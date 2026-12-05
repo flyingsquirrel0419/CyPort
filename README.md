@@ -8,7 +8,16 @@ No emulation, no streaming: the Apple Silicon Mac build runs directly on iOS / i
 > The app is built on your Mac from that copy. CyPort is an independent fan project and is **not affiliated with or endorsed by
 > CD PROJEKT RED**. *Cyberpunk 2077* is a trademark of CD PROJEKT S.A.
 
+<p align="center"><a href="https://ko-fi.com/thijs2004"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a><br>
+<sub>CyPort is free. If you enjoy it and want to say thanks, you can leave a tip on Ko-fi – completely optional.</sub></p>
+
 ---
+
+## About this fork
+
+This fork tracks [CyPort v1.6.1](https://github.com/Thijs2004/CyPort/releases/tag/v1.6.1) while retaining phone-only setup, Steam Cloud upload fixes, and the fork's touch-camera controls. Build the shim from source (the default) or use the fork's game-free GitHub Actions artifact; the optional upstream prebuilt shim does not contain fork-specific changes.
+
+The upstream mod manager supports compatible archive and script mods. Framework plugins are not supported by the phone-only setup. Upstream device results below are not test results for this fork.
 
 ## Status
 
@@ -31,7 +40,7 @@ No emulation, no streaming: the Apple Silicon Mac build runs directly on iOS / i
 | Online features (GOG Galaxy achievements, crash upload) | ❌ offline only (stubbed) |
 
 Tested on: **iPhone 16 Pro Max (A18 Pro, 8 GB), iOS 27.0.1**, built with Xcode 27; **iPhone Duo (12 GB), iOS 27.1**, built with Xcode 27.1.
-The build stamps the game with the iOS SDK of the Xcode it's built with: an iPhone Duo only shows apps built with the iOS 27 SDK at its real screen sizes.
+The build stamps the game with the iOS SDK of the Xcode it's built with, and at least **27.1**: an iPhone Duo only shows an app full screen when it says it was built with the iOS 27.1 SDK (27.0 leaves a black bar at the side), so builds made with Xcode 27.0 are stamped 27.1 too.
 
 ---
 
@@ -81,7 +90,7 @@ Two ways: **with a Mac** (below), or **without one** – see [No Mac](#no-mac-gi
    **Increased Memory Limit**, register your device, and download a *development* provisioning profile for it.
 2. **Build** on the Mac:
    ```bash
-   git clone https://github.com/Thijs2004/CyPort && cd CyPort
+   git clone https://github.com/flyingsquirrel0419/CyPort && cd CyPort
    REBUILD_SHIM=1 \
    GAME_APP="/path/to/Cyberpunk 2077/Cyberpunk2077.app" \
    BUNDLE_ID=com.yourname.cyport \
@@ -222,7 +231,11 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 - **Frame rate:** the game's *VSync* setting is its frame cap: 30 / 40 / 60 / 120 / Off. On a 120 Hz iPhone CyPort switches the
   screen to 120 Hz whenever the cap needs it (40, 120, Off – iOS would otherwise stay at 60 Hz and 40 would show as 30). Higher
   caps make the phone hot faster: **40** is a good choice for the open world, 60–120 for menus and short sessions.
-- Leave **frame generation off** – it adds GPU work and input delay.
+- **Frame generation** gives the highest frame rate once the phone is hot (45–58 FPS measured in the city on an iPhone 16 Pro Max,
+  20–30 without), at the cost of a little input delay.
+- **Menus** run at up to 60 FPS (not 120): a menu doesn't need more, and at 120 the phone used to be throttling before a save had
+  even loaded. Gameplay keeps the game's own frame rate.
+- Start with a **cool phone** and don't play while charging: a phone that is warm at the start throttles within a minute or two.
 - A clip-on phone cooler helps more than any setting: heat, not raw speed, is what limits the phone.
 
 ### Options – `Documents/Cyberpunk 2077/macshim.plist`
@@ -246,16 +259,110 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `RealPadCategory` = NO | show third-party controllers to the game as what they are (not as Xbox) |
 | `Drawables` = 2, `LowLatencyLockstep` = YES, `PadTiming` = YES | older low-latency methods (cost FPS) / controller delay measurement |
 | `FramePacing` = NO | no frame pacing hooks at all |
+| `MenuFPS` (number, default 60, 0 = off) | highest frame rate in menus, the map and loading screens (while the game has the pointer free) |
+| `AudioBufferMs` (number, default 20, 0 = iOS default) | audio hardware buffer CyPort asks iOS for (fewer audio thread wake-ups) |
+| `HeadroomAuto` = NO | don't switch Memory headroom on by itself on 10 GB+ phones that iOS gives only ~6 GB per app |
+| `PassMerge` = YES | join back-to-back render passes on the same images into one GPU pass (off: Cyberpunk's frames never allow it) |
+| `GPUBreakdown` = NO | no render pass / memory traffic numbers in the `gpu: busy` log line |
 | `Diagnostics` = YES | memory pool / GPU memory statistics in the log every 10 s |
+| `AudioPools` = NO | don't wrap the per-tick AVAudio setters (`setPosition:`, `setVolume:`...) in an autorelease pool. Wwise's audio thread never drains one, so without it autoreleased memory piles up for the whole session |
 | `WorkerSampler` = YES | worker-thread profile in the log every ~60 s (pauses the workers briefly – causes a hitch) |
 | `GPUSampler` = NO, `ConsoleLog` = YES | no GPU busy-time lines / also send the log to the system console |
 | `MemSizeGB` (number) | the RAM size the game is told (it sizes its memory budgets from it). Default: iOS's per-app limit + 1 GB, at most 7 GB (`MemoryFitMaxGB`), so the game stays under the limit; `MemoryFit` = NO = the real size |
+| `PadPoll` = NO, `PadCoalesce` = NO | controller sticks / triggers: don't read them once per frame / hand every report to the game unmerged |
+| `PadRumbleLimit` = NO | controller rumble (2.5): send every update the game makes (no merging, no "start now") – the old late / too-long rumble |
+| `PhoneRumble` = NO | no phone rumble with touch controls (start screen: Phone vibration) |
+| `SilentModeSound` = NO, `MixAudio` = YES | the silent switch mutes the game / other apps' music keeps playing (start screen switches) |
+| `MacOS26` = YES/NO | the game is told macOS 26, which unlocks Apple's MetalFX frame generation (start screen: Apple frame generation) |
+| `GPUBudgetGB` (number), `GPUBudgetFit` = YES | tell the game less GPU memory than Metal recommends (off by default: smaller GPU heaps can make the game crash itself) |
 | `CompactPools` = YES / NO | force / never use the small-address-space memory layout (used automatically without extended virtual addressing, e.g. a free Apple ID) |
 | `ResMode` (0–7), `AutoPlay`, `AutoKeys` | testing aids |
 
 Logs: *Files → On My iPhone → CyPort → `macshim.log`* (and `game_output.log`, the engine's own output).
 
 ---
+
+### Mods
+
+Mod support was built by **Lucas Prado ([@LucasPrado97](https://github.com/LucasPrado97))**. Thanks!
+
+**For players, in short:** download a mod from Nexus on the phone, tap **Mods → Import mod…**, pick the file, tap **Play**.
+No Mac and no signing are needed for mods.
+
+**What works (GOG 2.3.1, GOG 2.5 and Steam 2.5.0 game files):**
+- `.archive` mods: outfits, textures, cars, weapon skins, replacers
+- `.reds` script mods without framework requirements, compiled on the phone in about a second (a script that doesn't
+  compile is undone, and the game keeps its scripts)
+- import `.zip` / `.7z` / `.rar` / `.archive`, mods on/off, delete, profiles, load order, conflict and dependency checks,
+  automatic save backups
+
+Rule of thumb: if a mod's **Requirements** tab on Nexus is empty, it works.
+
+**Not yet:** mods that need RED4ext, Cyber Engine Tweaks, TweakXL, ArchiveXL, Codeware, Mod Settings, Input Loader,
+RedFileSystem, RedData, RedHttpClient or Audioware. iOS doesn't let an app change game code while it runs, so these
+frameworks need their hook points built into the game program, and the addresses for that are only known for one game
+build so far. Framework mods are planned for a later update. (For developers: the iOS ports and an experimental
+`MODS=` build for Steam Mac 2.5.0 are described in `docs/MOD-SUPPORT-HANDOFF.md`; untested inside the app.)
+
+Credits: mod support by Lucas Prado. The framework ports build on the work of wopss (RED4ext), psiberx (TweakXL,
+ArchiveXL, Codeware), yamashi and the Cyber Engine Tweaks team, jackhumbert (Mod Settings, Input Loader), rayshader
+(RedFileSystem, RedData, RedHttpClient), jac3km4 (redscript, red4ext-rs), cyb3rpsych0s1s (Audioware) and codeman101
+(the Mac ports). The on-phone script compiler is redscript by jac3km4. See `NOTICE`.
+
+#### How the Mods screen works
+
+The start screen has a **Mods** button (code: `shim/ModManager.swift`, `shim/ModManagerUI.swift`, `shim/ModManagerCore.c`).
+
+- **Import mod…** picks a `.zip`, `.7z`, `.rar` or bare `.archive` in Files. The archive is unpacked into a scratch folder
+  (libarchive, `shim/third_party/libarchive`), sorted, and shown before anything is installed:
+  `.archive` / `.archive.xl` go to `archive/Mac/mod/`, `r6/tweaks` files to `r6/tweaks/`, `r6/input/*.xml` to `r6/input/`,
+  `r6/scripts/**.reds` to `r6/scripts/<Mod>/`, CET Lua mods to `bin/x64/plugins/cyber_engine_tweaks/mods/<Mod>/`.
+  Windows `.dll`/`.exe`/`.asi`, RED4ext plugin packages and CET itself are refused; nothing from an archive is run.
+- **REDmod packages** (`mods/<name>/info.json`; REDmod is off in the Mac game) are converted on import:
+  `archives/*.archive` to `archive/Mac/mod/zz_redmod_<name>_*` (the prefix keeps REDmod's place after the classic archives),
+  `scripts/**.reds` to `r6/scripts/<name>/`, `tweaks/**.tweak|.yaml` to `r6/tweaks/<name>/` (TweakXL reads RED `.tweak` files).
+  `scripts/**.script` (whole copies of game scripts that only `redMod.exe` can merge) and `customSounds` are left out, and
+  the preview says why.
+- **PC audio mods** are converted on import (`shim/ModManagerAudio.swift`). A PC audio replacer keeps its loose Wwise
+  media at `base\sound\soundbanks\<id>.wem`; the Mac game reads `base\sound\soundbanks\media\<id>.wem`, another path
+  and so another hash, and the mod is never asked for its sound. The copy that gets installed has the Mac hash of every
+  such sound in its file table (entries sorted again, index checksum recomputed; no sound is re-encoded, the file keeps its
+  size). A `.bnk` of a Wwise bank version other than 150 is left out of the table, because the game refuses it. The preview
+  says "Audio: N sounds converted for the Mac game". An archive that was copied into `archive/Mac/mod` by hand gets an
+  orange "PC audio" badge and a "Convert audio for the Mac game" button in its details. The media ids of the Mac build are
+  in `shim/CyPortMacMedia.txt`. `tools/test_mod_audio.sh` checks on the Mac that the result is byte-identical to the Mac
+  converter's (`convert.py`).
+- **Dependencies**: the frameworks a mod uses (ArchiveXL, TweakXL, Codeware, CET, Mod Settings, Input Loader, RedFileSystem,
+  RedData, RedHttpClient, Audioware) are read from its files (`.xl`, tweaks, input xml, `import` lines in `.reds`, CET Lua)
+  and from readme / json requirement lists in the archive. The preview, the details panel and a red badge on the row say
+  which ones are turned off or not on the phone; a plugin that is only turned off can be turned on from there.
+- **Conflicts**: two mods that are on and ship the same archive resource (compared by the RDAR index), replace the same
+  script method (`@replaceMethod`), or a mod that is off whose file name is taken, get an orange badge and an explanation
+  in the details. **Load order…** lists the mods with archives; Apply renames the archives to `001__name`, `002__name`, …
+  (the game reads `archive/Mac/mod` in name order, first one wins) and "Remove numbers" renames them back. An optional
+  setting also writes `modlist.txt` (the Mac binary has the code that reads it; never confirmed running, so off by default).
+- **Profiles** (`CyPort/profiles/<name>.json`): a saved set of which mods and plugins are on. Loading one switches them
+  and recompiles the scripts when needed; if they don't compile, every switch is undone.
+- **Save backups** (`CyPort/save-backups/<date>/`): before scripts are recompiled or a plugin is switched, the saves
+  folder (`Library/Application Support/CD Projekt Red/Cyberpunk 2077/saves`) is copied, unless nothing in it changed since
+  the newest backup. On by default; the setting, the number of backups kept, "Back up now" and restore are on the screen.
+- Search box, sort (name / size / newest / on first), filter (all / on / off / problems), totals, and "Changed since the
+  last Play" (a snapshot is written to `CyPort/last-play.json` when Play is pressed).
+  With `MAC_HASHES` in the build, each `.archive` is checked against the Mac game's resources (what it replaces or adds).
+- Every mod has a switch (off = its files move to `CyPort/disabled/<id>/`), a details panel and Delete. Files that were
+  already in the game folder show up under "Found in the game folder" and work the same way.
+- **Plugins**: one switch per folder in `red4ext/plugins/` (off = moved to `CyPort/disabled-plugins/`).
+- **Scripts** are compiled on the phone (`SCC_DYLIB`, redscript 0.5.32) whenever a script mod or a plugin with scripts
+  changes: `r6/scripts` plus `red4ext/plugins/<Name>/Scripts` of every plugin that is on, always against the game's
+  original blob, kept as `CyPort/final.redscripts.original`. The new blob replaces `r6/cache/final.redscripts` only when the
+  compile succeeds; otherwise the change is undone and the compiler's message is shown.
+- `CyPort/` is the folder next to the game folder (`Documents/CyPort` on the phone's own storage); manifests are in
+  `CyPort/mods/<id>.json`.
+- Controller: D-pad moves, A switches, X opens details, Y imports, B goes back. In the panels every button shows its
+  controller button; up / down step through the sections of the details and the import preview; in Load order, A picks a
+  mod up, up / down carry it, X applies.
+- Code: `shim/ModManager.swift` (install, on/off, compile), `shim/ModManagerMore.swift` (dependencies, conflicts, load
+  order, profiles, save backups), `shim/ModManagerAudio.swift` (PC audio conversion), `shim/ModManagerUI.swift` (the screen).
 
 ## How it works
 
