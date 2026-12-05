@@ -524,8 +524,7 @@ enum GOGCloud {
 // MARK: - Steam Cloud
 
 enum SteamCloud {
-    /// the save files in Steam Cloud. Asks with Cloud.EnumerateUserFiles (the service the Steam client uses now); the
-    /// old UFS file list as a fallback - it went unanswered for a user ("Steam didn't answer in time", 2026-11-15).
+    /// Lists saves through the upstream change-list API. Keeps the fork's enumeration and old UFS fallbacks.
     /// A request that times out is tried once more on a fresh connection.
     static func list() async throws -> [CloudFile] {
         do { return try await listOnce() }
@@ -536,8 +535,12 @@ enum SteamCloud {
     }
     private static func listOnce() async throws -> [CloudFile] {
         try await SteamStore.shared.logOn()
+        do { return try await appFileChangelist() }
+        catch is CancellationError { throw CancellationError() }
+        catch { GameCloud.log("Steam: GetAppFileChangelist: \(error.localizedDescription) - trying legacy listing") }
         let raw: [(name: String, when: UInt64)]
         do { raw = try await enumerate() }
+        catch is CancellationError { throw CancellationError() }
         catch {
             GameCloud.log("Steam: Cloud.EnumerateUserFiles: \(error.localizedDescription) - trying the old file list")
             do { raw = try await ufsList() }
@@ -560,7 +563,7 @@ enum SteamCloud {
             var q = PBWriter(); q.u(1, UInt64(Game.steamApp)); q.b(2, true); q.u(3, 500); q.u(4, UInt64(start))
             let r = try await SteamStore.shared.cm.service("Cloud.EnumerateUserFiles#1", q, authed: true, timeout: 45)
             let files = r.all(1)
-            total = Int(r.u(2) ?? UInt64(start + files.count))
+            total = Int(exactly: r.u(2) ?? UInt64(start + files.count)) ?? (start + files.count)
             for raw in files {
                 let f = try PBMessage(raw)
                 if let n = f.s(3) { out.append((n, f.u(4) ?? 0)) }
@@ -579,8 +582,32 @@ enum SteamCloud {
         for raw in m.all(1) {
             let f = try PBMessage(raw)
             guard let name = f.s(2), (f.u(6) ?? 0) == 0 else { continue }              // skip deleted files
-            let prefix = f.u(8).flatMap { Int($0) < prefixes.count ? prefixes[Int($0)] : nil } ?? ""
+            let prefix = f.u(8).flatMap { $0 < UInt64(prefixes.count) ? prefixes[Int($0)] : nil } ?? ""
             out.append((prefix + name, f.u(4) ?? 0))
+        }
+        return out
+    }
+    private static func appFileChangelist() async throws -> [CloudFile] {
+        let cm = SteamStore.shared.cm
+        var q = PBWriter(); q.u(1, UInt64(Game.steamApp))
+        // Omit the last synced change number to request a full file list.
+        let m = try await cm.service("Cloud.GetAppFileChangelist#1", q, authed: true, timeout: 45)
+        guard (m.u(3) ?? 0) == 0 else { throw StoreError("Steam Cloud returned a partial file list") }
+        let prefixes = m.all(4).map { String(decoding: $0, as: UTF8.self) }
+        var out: [CloudFile] = []
+        for raw in m.all(2) {
+            let f = try PBMessage(raw)
+            guard let name = f.s(1), (f.u(5) ?? 0) == 0 else { continue } // only persisted files
+            let prefix: String
+            if let index = f.u(7) {
+                guard index < UInt64(prefixes.count) else { throw StoreError("Steam Cloud returned an invalid save path prefix") }
+                prefix = prefixes[Int(index)]
+            } else {
+                prefix = ""
+            }
+            guard let rel = GameCloud.slotPath(prefix + name) else { continue }
+            let when = Date(timeIntervalSince1970: TimeInterval(f.u(3) ?? 0))
+            out.append(CloudFile(rel: rel, modified: when, remote: prefix + name) { try await download(prefix.isEmpty ? [name] : [prefix + name, name]) })
         }
         return out
     }

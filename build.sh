@@ -41,7 +41,7 @@ if [ "$NO_GAME" != "1" ]; then
 fi
 rm -rf "$OUT/Payload" "$OUT"/*.ipa; mkdir -p "$APP/Frameworks"   # only our own outputs are cleared
 
-if [ "${REBUILD_SHIM:-0}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
+if [ "${REBUILD_SHIM:-1}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
   command -v clang >/dev/null || { echo "Xcode command line tools required: xcode-select --install"; exit 1; }
 # ---- find an iOS SDK: $SDK, Xcode, Theos, or download the standalone iPhoneOS 16.5 SDK (no Xcode needed)
 find_sdk() {
@@ -73,23 +73,31 @@ if command -v swiftc >/dev/null 2>&1 || xcrun -f swiftc >/dev/null 2>&1; then
   SWIFTC="$(xcrun -f swiftc 2>/dev/null || command -v swiftc)"; TC="$(dirname "$(dirname "$SWIFTC")")"
   "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -emit-object -module-name MacShimUI \
     -wmo "$HERE/shim/Launcher.swift" "$HERE/shim/StoresCore.swift" "$HERE/shim/StoresUI.swift" "$HERE/shim/GameCloud.swift" \
+    "$HERE/shim/ModManager.swift" "$HERE/shim/ModManagerMore.swift" "$HERE/shim/ModManagerAudio.swift" "$HERE/shim/ModManagerUI.swift" \
     "$HERE/shim/MachORetarget.swift" "$HERE/shim/GameInstaller.swift" "$HERE/shim/InstallerUI.swift" "$HERE/shim/CyStyle.swift" "$HERE/shim/DownloadPiP.swift" "$HERE/shim/MachOSign.swift" -o "$APP/Frameworks/Launcher.o" \
     || { echo "error: the SwiftUI screens (shim/*.swift) didn't compile - see above" >&2; exit 1; }
   SWIFT_OBJ="$APP/Frameworks/Launcher.o"
   SWIFT_LD="-L$SDK/usr/lib/swift -L$TC/lib/swift/iphoneos -Xlinker -rpath -Xlinker /usr/lib/swift"
+else
+  echo "error: Xcode swiftc is required for the launcher, installer and mod manager" >&2
+  exit 1
 fi
+# the mod manager (shim/ModManager*.swift, ModManagerCore.c) unpacks zip / 7z / rar with libarchive, linked in with hidden
+# symbols; the static libraries are in the repo (shim/third_party/libarchive/build-ios.sh rebuilds them)
+LA="$HERE/shim/third_party/libarchive"
 clang $LDFLAG -target arm64-apple-ios16.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 $SWIFT_LD \
   -install_name @rpath/libMacShim.dylib -compatibility_version 9999.0.0 -current_version 9999.0.0 \
   -framework Foundation -framework UIKit -framework GameController -framework QuartzCore \
   -framework Security -framework CoreGraphics -framework CoreFoundation -framework Metal -framework UniformTypeIdentifiers -framework WebKit \
   -framework AVFoundation -framework AVKit -framework CoreMedia -framework CoreVideo -lz \
+  -lbz2 -liconv -Wl,-load_hidden,"$LA/ios/libarchive.a" -Wl,-load_hidden,"$LA/ios/liblzma.a" \
   -Wl,-reexport_framework,Foundation -Wl,-reexport_framework,CoreGraphics -Wl,-reexport_framework,Security -Wl,-reexport_framework,Metal \
-  "$HERE/shim/MacShim.m" "$HERE/shim/MacShimC.c" "$HERE/shim/PadLayout.c" "$HERE/shim/StoreCodecs.c" "$HERE/shim/third_party/lzma/LzmaDec.c" $SWIFT_OBJ \
+  "$HERE/shim/MacShim.m" "$HERE/shim/PassMerge.m" "$HERE/shim/MacShimC.c" "$HERE/shim/PadLayout.c" "$HERE/shim/StoreCodecs.c" "$HERE/shim/ModManagerCore.c" "$HERE/shim/third_party/lzma/LzmaDec.c" $SWIFT_OBJ \
   -o "$APP/Frameworks/libMacShim.dylib"
 rm -f "$APP/Frameworks/Launcher.o"
 
 else
-  echo "==> 1/4 using prebuilt MacShim (compiled from shim/*.m, *.c; REBUILD_SHIM=1 to recompile)"
+  echo "==> 1/4 using the upstream prebuilt MacShim (does not include fork-only shim changes)"
   cp "$HERE/prebuilt/libMacShim.dylib" "$APP/Frameworks/libMacShim.dylib"
 fi
 rm -rf "$APP"/Frameworks/*.dSYM
@@ -111,6 +119,16 @@ OLD_SHIM=0
 if ! grep -q MSSceneDelegate "$APP/Frameworks/libMacShim.dylib"; then
   OLD_SHIM=1; SDK_VER="18.0"; SDK_NAME=""; SDK_BUILD=""
   echo "    this MacShim predates scene support: stamping iOS SDK 18.0 (REBUILD_SHIM=1 for an iPhone Duo's real screen sizes)"
+fi
+# iPhone Duo: an app stamped with the iOS 27.0 SDK gets a letterboxed window there (on the outer screen 386 of 466 pt
+# beside a black bar); 27.1 is the first SDK that gives an app the whole of both screens. Xcode 27.0 builds are stamped
+# 27.1 so the IPA fits the Duo whoever builds it (IOS_SDK_VERSION still wins; old shims stay at 18.0).
+if [ "$OLD_SHIM" = 0 ] && [ -z "${IOS_SDK_VERSION:-}" ]; then
+  SV_MAJ="${SDK_VER%%.*}"; SV_MIN="${SDK_VER#*.}"; SV_MIN="${SV_MIN%%.*}"
+  if [ "$SV_MAJ" -lt 27 ] || { [ "$SV_MAJ" -eq 27 ] && [ "${SV_MIN:-0}" -lt 1 ]; }; then
+    echo "    Xcode's iOS SDK is $SDK_VER: stamping 27.1 instead (the first SDK an iPhone Duo shows full screen)"
+    SDK_VER="27.1"; SDK_NAME="iphoneos27.1"; SDK_BUILD=""
+  fi
 fi
 if [ -n "$GAME_APPS" ] || [ "$NO_GAME" = "1" ]; then
 echo "==> 2/4 game versions -> Games/<version>/ (one app, the starter picks the version that fits the game data)"
@@ -144,13 +162,45 @@ clang -target arm64-apple-ios16.0 -isysroot "$SDK_DIR" -O2 "$HERE/app/starter.c"
 echo "    starter stamped with iOS SDK $SDK_VER"
 else
 echo "==> 2/4 retarget game binary + libraries (macOS -> iOS load commands only, iOS SDK $SDK_VER)"
-python3 "$HERE/tools/ios_retarget.py" --sdk "$SDK_VER" "$GAME_APP/Contents/MacOS/Cyberpunk2077" "$APP/Cyberpunk2077" >/dev/null
+# hook sites for the plugins only when the plugin pack goes in (MODS=, Steam Mac 2.5.0): see the MODS block below
+MODS_OK=0
+if [ -n "${MODS:-}" ] && [ "${MODS}" != "0" ] && [ -f "$MODS/ModSupport/manifest.json" ]; then
+  WANT_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gameUUID"])' "$MODS/ModSupport/manifest.json")
+  HAVE_UUID=$(dwarfdump --uuid "$GAME_APP/Contents/MacOS/Cyberpunk2077" 2>/dev/null | awk '{print $2}' | head -1)
+  [ "$HAVE_UUID" = "$WANT_UUID" ] && MODS_OK=1
+fi
+CYPORT_MODS=$MODS_OK python3 "$HERE/tools/ios_retarget.py" --sdk "$SDK_VER" "$GAME_APP/Contents/MacOS/Cyberpunk2077" "$APP/Cyberpunk2077" >/dev/null
 chmod +x "$APP/Cyberpunk2077"
 for f in "$GAME_APP"/Contents/Frameworks/*.dylib; do
   # the libraries keep SDK 18.0: stamped newer, dyld checks them more strictly and refuses libBink2MacArm64.dylib
   # ("mis-aligned LINKEDIT string pool"); only the main executable's SDK decides the screen size
   python3 "$HERE/tools/ios_retarget.py" "$f" "$APP/Frameworks/$(basename "$f")" >/dev/null
 done
+fi
+# mod manager extras, both optional (the Mods screen says so when one is missing):
+#   SCC_DYLIB   the on-device redscript compiler (redscript-ios dist/ios/libscc_lib.dylib): script mods compile on the phone
+#   MAC_HASHES  sorted u64 list of the Mac game's resources (Mods Nexus/.cyport-mac-hashes.bin): import checks what an .archive replaces
+SCC_DYLIB="${SCC_DYLIB:-$HERE/prebuilt/libscc_lib.dylib}"    # prebuilt: redscript 0.5.32 (MIT), github.com/LucasPrado97/redscript branch ios
+MAC_HASHES="${MAC_HASHES:-}"
+if [ -f "$SCC_DYLIB" ]; then cp "$SCC_DYLIB" "$APP/Frameworks/libscc_lib.dylib"; echo "    + redscript compiler: $SCC_DYLIB"; else echo "    (no SCC_DYLIB: script mods can't be compiled on the phone)"; fi
+# the Wwise media ids of the Mac build: PC audio mods are converted on import (shim/ModManagerAudio.swift)
+cp "$HERE/shim/CyPortMacMedia.txt" "$APP/CyPortMacMedia.txt"
+if [ -f "$MAC_HASHES" ]; then cp "$MAC_HASHES" "$APP/CyPortMacHashes.bin"; echo "    + game resource list: $MAC_HASHES"; else echo "    (no MAC_HASHES: imported archives are not checked against the game)"; fi
+# RED4ext for iOS (CyPort-red4ext build): the shim loads Frameworks/RED4ext.dylib before the game starts
+if [ -n "${RED4EXT_DYLIB:-}" ]; then cp "$RED4EXT_DYLIB" "$APP/Frameworks/RED4ext.dylib"; echo "    + RED4ext: $RED4EXT_DYLIB"; fi
+# MODS=<folder>: the plugin pack from tools/make-mod-pack.sh (RED4ext, TweakXL, ArchiveXL, Codeware, CET, ...): its dylibs
+# go to Frameworks/ (signed with the app), its data to ModSupport/. Only for the game program the hook sites are made for
+# (Steam Mac 2.5.0) in a one-version app: anything else would carry 35 MB of plugins that can never load.
+if [ -n "${MODS:-}" ] && [ "${MODS}" != "0" ]; then
+  [ -f "$MODS/ModSupport/manifest.json" ] || { echo "MODS=$MODS: no ModSupport/manifest.json (run tools/make-mod-pack.sh)"; exit 1; }
+  WANT_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gameUUID"])' "$MODS/ModSupport/manifest.json")
+  HAVE_UUID=$(dwarfdump --uuid "$GAME_APP/Contents/MacOS/Cyberpunk2077" 2>/dev/null | awk '{print $2}' | head -1)
+  if [ -n "$GAME_APPS" ]; then echo "    (MODS: not bundled - framework mods need an app built for one game version, GAME_APP=)"
+  elif [ "$HAVE_UUID" != "$WANT_UUID" ]; then echo "    (MODS: not bundled - the plugins are for Steam Mac 2.5.0 ($WANT_UUID), this game program is ${HAVE_UUID:-unknown})"
+  else
+    cp "$MODS/Frameworks/"*.dylib "$APP/Frameworks/"; rm -rf "$APP/ModSupport"; cp -R "$MODS/ModSupport" "$APP/ModSupport"
+    echo "    + mod support pack $(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["pack"], "-", ", ".join(p["name"] for p in m["plugins"]))' "$MODS/ModSupport/manifest.json")"
+  fi
 fi
 sed "s/__BUNDLE_ID__/$BUNDLE_ID/" "$HERE/app/Info.plist" > "$APP/Info.plist"
 if [ "$OLD_SHIM" = 1 ]; then plutil -remove UIApplicationSceneManifest "$APP/Info.plist"; fi

@@ -55,15 +55,19 @@ id NSApp = nil;
 static void MSStartReadProgress(void);
 static _Atomic long long g_noCopyN, g_noCopyBytes, g_bufTexN, g_bufTexBad;
 static double MSCfgD(NSString *k, double def);
+void MSPassMergeFlush(id cb); BOOL MSPassMergeInstall(id<MTLDevice> dev, BOOL wanted); NSString *MSPassMergeStats(void);   /* PassMerge.m */
 static NSString *MSQuarantineStats(void);
 static NSDictionary *MSConfig(void);
 static NSInteger MSPref(NSString *k, NSInteger def);
 static void MSStatusCreate(void);
 static void MSTouchPadCreate(UIWindowScene *sc);
 static void MSTVRoute(void); static void MSTVObserve(void);
-static void MSLowLatencyWait(void); static void MSInputReport(void); static void MSPollBegin(void); static void MSFxReport(void); static void MSHookControllerEffects(void);
+static void MSLowLatencyWait(void); static void MSInputReport(void); static void MSPollBegin(void); static void MSFxReport(void); static void MSRumReport(void); static void MSHookControllerEffects(void);
 /* TV out: the phone shows the picture too (TVMirror = NO: phone stays black, saves a little power) */
 @class CAMetalLayer; static CAMetalLayer *g_mirrorLayer; static _Atomic BOOL g_mirrorOn;
+/* CET overlay (see "CET overlay" below): Cyber Engine Tweaks' ImGui layer, the "CET" touch button's handler, overlay open */
+static CAMetalLayer *g_overlayLayer; static void (*g_ovToggle)(void); static _Atomic BOOL g_ovCapture;
+static BOOL MSIsOverlayDrawable(id d);
 static BOOL MSMirrorFit(UIView *v, CGRect *r);
 @class NSWindow; static __weak NSWindow *g_gameWin;
 
@@ -90,6 +94,9 @@ static _Atomic double g_mqBeat, g_mqAsked;
    needed the memory and closed it). */
 static _Atomic BOOL g_inBackground;
 static NSHashTable *g_audioEngines;
+static BOOL MSMacOS26On(void); static int g_mac26;
+static _Atomic BOOL g_smoothStop;              /* frame generation went on while playing: smooth pacing stops now */
+static void MSAudioSessionSetup(const char *why);
 extern void _dispatch_main_queue_callback_4CF(void *msg);
 static void MSMainAsync(dispatch_block_t b) { CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, b); CFRunLoopWakeUp(CFRunLoopGetMain()); }
 /* Game on its own thread (GameThread, default on; start screen "Smooth controls"). The Mac game runs its whole loop on
@@ -305,6 +312,13 @@ static CGRect MSUIFromAK(CGRect r) { double k = MSAKScale(); return CGRectMake(r
 - (CGRect)visibleFrame { return [self frame]; }
 - (CGFloat)backingScaleFactor { double s; MacShimScreenInfo(0, 0, &s, 0); return [MSConfig()[@"Retina2x"] isEqual:@NO] ? s : 2; }
 - (NSInteger)maximumFramesPerSecond { double f; MacShimScreenInfo(0, 0, 0, &f); return (NSInteger)f; }
+/* The game asks for these every frame (macOS 12+ NSScreen). Unimplemented, each call went through message forwarding,
+   whose NSInvocation / NSMethodSignature are autoreleased - and this runs on the game thread outside any pool, so they
+   were never freed: system malloc grew ~7 MB a minute until iOS killed the game. It also returned garbage in d0. Both
+   report the screen's current rate (min = max: fixed refresh, no variable refresh rate; CyPort paces frames itself). */
+- (NSTimeInterval)minimumRefreshInterval { double f = 0; MacShimScreenInfo(0, 0, 0, &f); return f > 0 ? 1.0 / f : 1.0 / 60; }
+- (NSTimeInterval)maximumRefreshInterval { double f = 0; MacShimScreenInfo(0, 0, 0, &f); return f > 0 ? 1.0 / f : 1.0 / 60; }
+- (NSTimeInterval)displayUpdateGranularity { return 0; }
 - (CGFloat)maximumExtendedDynamicRangeColorComponentValue {
     __block CGFloat v = 1; MSOnMain(^{ id n = [MSPhoneScreen() valueForKey:@"currentEDRHeadroom"]; if ([n respondsToSelector:@selector(doubleValue)]) v = [n doubleValue]; }); return v < 1 ? 1 : v; }
 - (CGFloat)maximumPotentialExtendedDynamicRangeColorComponentValue {
@@ -323,7 +337,7 @@ static CGRect MSUIFromAK(CGRect r) { double k = MSAKScale(); return CGRectMake(r
 @property(nonatomic) CGPoint locationInWindow; @property(nonatomic) unsigned short keyCode;
 @property(nonatomic) CGFloat scrollingDeltaX, scrollingDeltaY, deltaX, deltaY; @property(nonatomic) BOOL hasPreciseScrollingDeltas, isARepeat;
 @property(nonatomic) NSTimeInterval timestamp; @property(nonatomic, copy) NSString *characters, *charactersIgnoringModifiers;
-@property(nonatomic, weak) id window;
+@property(nonatomic, weak) id window; @property(nonatomic) BOOL msTyped;   /* from the ⌨ keyboard: passes controller-only mode */
 + (CGPoint)mouseLocation;
 + (id)addLocalMonitorForEventsMatchingMask:(unsigned long long)mask handler:(NSEvent *(^)(NSEvent *))h;
 + (void)removeMonitor:(id)m;
@@ -662,6 +676,52 @@ static CGPoint MSTouchIn(UITouch *t, UIView *host) {
                                                fmin(fmax((p.y - r.origin.y) / r.size.height, 0), 1) * h.height);
     return CGPointMake(p.x / s.width * h.width, p.y / s.height * h.height);
 }
+/* ================================================================ CET overlay: begin
+ * Cyber Engine Tweaks (a RED4ext plugin, CyPort-red4ext/cet, branch ios-overlay) draws its ImGui overlay (console, mod
+ * windows) into a transparent CAMetalLayer of its own, over the game's picture. It finds these four functions with dlsym:
+ *   MSRegisterOverlayLayer(layer)   the shim puts CET's CAMetalLayer over the game view, keeps it the view's size, and
+ *                                   leaves it out of frame pacing, low latency, the frame counters and the TV mirror
+ *                                   (ms_nextDrawable and the present hooks). NULL takes it away again. Returns 1.
+ *   MSOverlaySetToggleHandler(fn)   the touch pad gets a "CET" button; a tap calls fn on the main thread (CET opens or
+ *                                   closes its overlay). With a controller or mouse connected (pad hidden) the button
+ *                                   stays on screen alone. NULL removes the button.
+ *   MSOverlaySetCapture(on)         overlay open: the touch pad hides (only "CET" and the keyboard button stay), so every
+ *                                   finger reaches the game view and becomes mouse events (tap = click, drag = scroll,
+ *                                   hold then drag = mouse drag, two-finger tap = right click); keyboard and mouse
+ *                                   events also pass controller-only mode. CET takes them in its NSEvent local monitor
+ *                                   and keeps them from the game.
+ *   MSOverlayShowKeyboard(show)     opens / closes the iPhone keyboard (the pad's keyboard button does the same).
+ * All four may be called from any thread. */
+static __weak UIView *g_ovKeyInput;                 /* the pad's MSKeyInput */
+static BOOL MSIsOverlayDrawable(id d) {
+    CAMetalLayer *l = g_overlayLayer;
+    return l && d && [d respondsToSelector:@selector(layer)] && [(id<CAMetalDrawable>)d layer] == l;
+}
+static void MSOverlayAttach(void) {                 /* main thread: over the game's layer, the size of the game view */
+    CAMetalLayer *l = g_overlayLayer; UIView *h = (UIView *)g_hostView; if (!l || !h) return;
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    if (l.superlayer != h.layer) { [l removeFromSuperlayer]; [h.layer addSublayer:l]; MSLogf(@"CET overlay: layer on the game view (%.0fx%.0f pt)", h.bounds.size.width, h.bounds.size.height); }
+    l.zPosition = 1000; l.frame = h.bounds;
+    [CATransaction commit];
+}
+__attribute__((visibility("default"))) int MSRegisterOverlayLayer(void *layer) {
+    CAMetalLayer *l = (__bridge CAMetalLayer *)layer, *old = g_overlayLayer;
+    g_overlayLayer = l;                              /* exempt from pacing before its first nextDrawable */
+    dispatch_block_t b = ^{ if (old && old != l) [old removeFromSuperlayer]; MSOverlayAttach(); };
+    if (NSThread.isMainThread) b(); else MSMainAsync(b);
+    return 1;
+}
+__attribute__((visibility("default"))) void MSOverlaySetToggleHandler(void (*fn)(void)) {
+    g_ovToggle = fn; MSLogf(@"CET overlay: touch button %@", fn ? @"on" : @"off");
+}
+__attribute__((visibility("default"))) void MSOverlaySetCapture(int on) {
+    if (g_ovCapture == (on != 0)) return;
+    g_ovCapture = on != 0; MSLogf(@"CET overlay: %@", on ? @"open - touches, mouse and keys go to it" : @"closed");
+}
+__attribute__((visibility("default"))) void MSOverlayShowKeyboard(int show) {
+    MSMainAsync(^{ UIView *k = g_ovKeyInput; if (!k) return; if (show) [k becomeFirstResponder]; else [k resignFirstResponder]; });
+}
+/* ================================================================ CET overlay: end */
 @implementation MSHostView
 - (instancetype)initWithFrame:(CGRect)f {
     self = [super initWithFrame:f]; if (!self) return nil;
@@ -674,7 +734,7 @@ static CGPoint MSTouchIn(UITouch *t, UIView *host) {
     pan.allowedScrollTypesMask = UIScrollTypeMaskAll; pan.allowedTouchTypes = @[]; pan.minimumNumberOfTouches = 0; [self addGestureRecognizer:pan];
     return self;
 }
-- (void)layoutSubviews { [super layoutSubviews]; [self.owner msLayoutFromHost]; }
+- (void)layoutSubviews { [super layoutSubviews]; [self.owner msLayoutFromHost]; MSOverlayAttach(); /* CET overlay */ }
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_cursorHidden ? [UIPointerStyle hiddenPointerStyle] : nil; }
 
 - (NSEvent *)msEvent:(NSUInteger)type at:(CGPoint)p {
@@ -755,13 +815,13 @@ static void MSLeftPress(int by, BOOL down) {
        keyboard + mouse - prompts changed and the pad seemed to stop working. Menus still take taps.
        TouchWithController = YES brings the old behaviour back. */
     static int touchPad = -1; if (touchPad < 0) touchPad = MSCfgD(@"TouchWithController", 0) != 0;
-    if (ph == 0 && g_realPad && g_pointerLocked && !touchPad) {
+    if (ph == 0 && g_realPad && g_pointerLocked && !touchPad && !g_ovCapture /* CET overlay */) {
         static int n; if (n++ < 3) MSLogf(@"touch: ignored in gameplay while a controller is connected");
         return;
     }
     if (ph == 0) {
         g_fBeganAt = CACurrentMediaTime();
-        MSOpenMouseGate();
+        if (!g_ovCapture /* CET overlay: the game's mouse state stays as it is */) MSOpenMouseGate();
         if (!g_fEntered) { g_fEntered = YES; MSDispatch([self msEvent:MSEnter at:p]); }     /* the game tracks "cursor in view" */
         if (g_fTouch) { if (g_fMode == 0) g_fFingers = 2; return; }                         /* second finger: right click on release */
         g_fTouch = t; g_fStart = g_fLast = p; g_fMode = 0; g_fFingers = 1; unsigned gen = ++g_fGen;
@@ -1322,13 +1382,94 @@ static void MSAnnounceEarlyPads(void);
 @end
 
 /* ---------------------------------------------------------------- keyboard -> NSEvent */
-static void MSKey(GCKeyCode code, BOOL pressed) {
+static void MSKeyEvent(GCKeyCode code, BOOL pressed, NSString *chars, BOOL typed) {
     NSNumber *mk = MSKeyMap()[@((NSInteger)code)]; if (!mk) return; unsigned short mac = mk.unsignedShortValue;
     NSUInteger f = MSFlagForMac(mac); NSEvent *e = [NSEvent new]; e.keyCode = mac; e.timestamp = CACurrentMediaTime(); e.locationInWindow = g_mouse;
+    if (chars) e.characters = e.charactersIgnoringModifiers = chars;
+    e.msTyped = typed;
     if (f) { if (pressed) g_modFlags |= f; else g_modFlags &= ~f; e.type = MSFlagsChanged; }
     else   { e.type = pressed ? MSKeyDown : MSKeyUp; }
     e.modifierFlags = g_modFlags; MSDispatch(e);
 }
+static void MSKey(GCKeyCode code, BOOL pressed) { MSKeyEvent(code, pressed, nil, NO); }
+static void MSKeyChars(GCKeyCode code, BOOL pressed, NSString *chars) { MSKeyEvent(code, pressed, chars, YES); }   /* ⌨ only */
+static void MSTypedKey(GCKeyCode code, BOOL pressed) { MSKeyEvent(code, pressed, nil, YES); }
+/* Codeware asks whether Shift is down when it turns a key into text (its WidgetInputService). */
+__attribute__((visibility("default"))) int MSKeyboardShiftDown(void) { return (g_modFlags & (1u << 17)) != 0; }   /* NSEventModifierFlagShift */
+/* The ⌨ touch button's iPhone keyboard: every typed character becomes the key press a US keyboard would make (Shift
+   held for capitals and shifted symbols), so the game's and the mods' text fields get it like a hardware keyboard. */
+static void MSTypeChar(unichar ch) {
+    static const char *plain = "abcdefghijklmnopqrstuvwxyz1234567890", *shiftSym = "!@#$%^&*()";
+    static const char sym[] = "-=[]\\;'`,./", symShift[] = "_+{}|:\"~<>?";   /* 11 keys each, HID 45..56 without 50 */
+    static const int symHid[] = { 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56 };
+    NSInteger hid = 0; BOOL shift = NO;
+    /* the iPhone keyboard types typographic quotes and dashes even with smart punctuation off in some layouts:
+       code (CET console, Lua) needs the plain ones */
+    switch (ch) { case 0x2018: case 0x2019: case 0x201B: case 0x2032: ch = '\''; break;
+                  case 0x201C: case 0x201D: case 0x201F: case 0x2033: ch = '"'; break;
+                  case 0x2013: case 0x2014: ch = '-'; break; case 0x2026: MSTypeChar('.'); MSTypeChar('.'); ch = '.'; break;
+                  case 0x00A0: ch = ' '; break; default: break; }
+    if (ch >= 'A' && ch <= 'Z') { shift = YES; ch = ch - 'A' + 'a'; }
+    const char *q = ch < 128 ? strchr(plain, (int)ch) : NULL;
+    if (q && ch) { long i = q - plain; hid = i < 26 ? 4 + i : 30 + (i - 26); }
+    else if (ch < 128 && ch && (q = strchr(shiftSym, (int)ch))) { hid = 30 + (q - shiftSym); shift = YES; }
+    else if (ch == ' ') hid = 44;
+    else if (ch == '\n') hid = 40;
+    else if (ch == '\t') hid = 43;
+    else for (int i = 0; i < 11 && !hid; i++) { if (ch == (unichar)sym[i]) hid = symHid[i]; else if (ch == (unichar)symShift[i]) { hid = symHid[i]; shift = YES; } }
+    if (!hid) return;                                             /* not on a US keyboard (accents, emoji): skipped */
+    NSString *chars = ch == '\n' ? @"\r" : [NSString stringWithCharacters:&ch length:1];
+    if (shift) { MSTypedKey((GCKeyCode)225, YES); chars = chars.uppercaseString; }   /* Left Shift */
+    MSKeyChars((GCKeyCode)hid, YES, chars); MSKeyChars((GCKeyCode)hid, NO, chars);
+    if (shift) MSTypedKey((GCKeyCode)225, NO);
+}
+@interface MSKeyInput : UIView <UIKeyInput>
+@property(nonatomic) UITextAutocorrectionType autocorrectionType; @property(nonatomic) UITextAutocapitalizationType autocapitalizationType;
+@property(nonatomic) UITextSpellCheckingType spellCheckingType; @property(nonatomic) UIKeyboardType keyboardType;
+@property(nonatomic) UITextSmartQuotesType smartQuotesType; @property(nonatomic) UITextSmartDashesType smartDashesType;
+@end
+@implementation MSKeyInput
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f]; self.userInteractionEnabled = NO; self.alpha = 0.01;
+    _autocorrectionType = UITextAutocorrectionTypeNo; _autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _spellCheckingType = UITextSpellCheckingTypeNo; _keyboardType = UIKeyboardTypeASCIICapable;
+    _smartQuotesType = UITextSmartQuotesTypeNo; _smartDashesType = UITextSmartDashesTypeNo;
+    return self;
+}
+- (BOOL)canBecomeFirstResponder { return YES; }
+/* a row above the iPhone keyboard with the keys it lacks: Esc, Tab, F1-F12 (mods' hotkeys, e.g. F2/F3) */
+- (UIView *)inputAccessoryView {
+    static UIScrollView *bar; if (bar) return bar;
+    bar = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+    bar.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.95]; bar.showsHorizontalScrollIndicator = NO;
+    NSArray *keys = @[ @"Paste", @"Esc", @"Tab", @"F1", @"F2", @"F3", @"F4", @"F5", @"F6", @"F7", @"F8", @"F9", @"F10", @"F11", @"F12" ];
+    CGFloat x = 6;
+    for (NSUInteger i = 0; i < keys.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:keys[i] forState:UIControlStateNormal]; b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15]; b.layer.cornerRadius = 6;
+        CGFloat w = i == 0 ? 64 : 50; b.frame = CGRectMake(x, 6, w, 32); x += w + 6;
+        b.tag = i == 0 ? -1 : i == 1 ? 41 : i == 2 ? 43 : 58 + (NSInteger)(i - 3);   /* Paste; HID: Escape, Tab, F1..F12 */
+        [b addTarget:self action:@selector(msAccessoryKey:) forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:b];
+    }
+    bar.contentSize = CGSizeMake(x, 44);
+    return bar;
+}
+- (void)msAccessoryKey:(UIButton *)b {
+    if (b.tag == -1) {                                   /* Paste: types the iPhone clipboard's text (first 4000 characters) */
+        NSString *t = UIPasteboard.generalPasteboard.string ?: @"";
+        if (t.length > 4000) t = [t substringToIndex:4000];
+        MSLogf(@"touch pad: pasting %lu characters", (unsigned long)t.length);
+        [self insertText:t]; return;
+    }
+    MSTypedKey((GCKeyCode)b.tag, YES); MSTypedKey((GCKeyCode)b.tag, NO);
+}
+- (BOOL)hasText { return YES; }                                   /* so Backspace always reaches the game */
+- (void)insertText:(NSString *)t { for (NSUInteger i = 0; i < t.length; i++) MSTypeChar([t characterAtIndex:i]); }
+- (void)deleteBackward { MSKeyChars((GCKeyCode)42, YES, @"\b"); MSKeyChars((GCKeyCode)42, NO, @"\b"); }   /* Backspace */
+@end
 static void MSAttachKeyboard(GCKeyboard *kb) {
     kb.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *k, GCControllerButtonInput *b, GCKeyCode code, BOOL pressed) { MSKey(code, pressed); };
 }
@@ -1339,7 +1480,7 @@ static void MSAttachKeyboard(GCKeyboard *kb) {
    connected, UIKit pointer events (iPad) are ignored so nothing arrives twice. */
 static os_unfair_lock g_gcmLock = OS_UNFAIR_LOCK_INIT;
 static CGPoint MSGCMouseAt(MSHostView *h) {
-    if (g_pointerLocked) return CGPointMake(h.bounds.size.width / 2, h.bounds.size.height / 2);
+    if (g_pointerLocked && !g_ovCapture /* CET overlay: the mouse points at its windows */) return CGPointMake(h.bounds.size.width / 2, h.bounds.size.height / 2);
     if (!g_gcmCursorSet) { g_gcmCursor = CGPointMake(h.bounds.size.width / 2, h.bounds.size.height / 2); g_gcmCursorSet = YES; }
     return g_gcmCursor;
 }
@@ -1454,7 +1595,7 @@ static _Atomic long long g_padOnlyDropped;
 static BOOL MSIsKBMEvent(NSUInteger t) { return (t >= MSLDown && t <= MSFlagsChanged) || t == MSScroll || (t >= MSODown && t <= MSODrag); }
 static void MSDispatch(NSEvent *e) {
     if (!MSOnGameThread()) { MSGameAsync(^{ MSDispatch(e); }); return; }    /* touch / mouse / keys come from the main thread */
-    if (MSIsKBMEvent(e.type) && MSPadOnly()) {
+    if (MSIsKBMEvent(e.type) && MSPadOnly() && !e.msTyped && !g_ovCapture /* CET overlay */) {
         if (g_padOnlyDropped++ < 3) MSLogf(@"controller only: event type %lu not sent to the game (a controller is connected)", (unsigned long)e.type);
         return;
     }
@@ -1552,7 +1693,7 @@ static NSString *MSGB(uint64_t b) { return [NSString stringWithFormat:@"%.1f GB"
     _info = [UILabel new]; _info.numberOfLines = 0; _info.textColor = [UIColor colorWithWhite:0.8 alpha:1]; _info.font = [UIFont systemFontOfSize:17];
     _importBtn = [UIButton buttonWithType:UIButtonTypeSystem]; _importBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
     [_importBtn addTarget:self action:@selector(importTapped) forControlEvents:UIControlEventTouchUpInside];
-    _ssdBtn = [UIButton buttonWithType:UIButtonTypeSystem]; [_ssdBtn setTitle:@"Play from the SSD instead (no copy)…" forState:UIControlStateNormal];
+    _ssdBtn = [UIButton buttonWithType:UIButtonTypeSystem]; [_ssdBtn setTitle:@"Play from the SSD instead (no copy, experimental)…" forState:UIControlStateNormal];
     _ssdBtn.titleLabel.font = [UIFont systemFontOfSize:15]; [_ssdBtn addTarget:self action:@selector(ssdTapped) forControlEvents:UIControlEventTouchUpInside];
     _bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault]; _bar.hidden = YES;
     _status = [UILabel new]; _status.numberOfLines = 0; _status.textColor = UIColor.systemOrangeColor; _status.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
@@ -1561,7 +1702,7 @@ static NSString *MSGB(uint64_t b) { return [NSString stringWithFormat:@"%.1f GB"
     [_storeBtn setTitle:@"Download from Steam, GOG or Epic…" forState:UIControlStateNormal];
     [_storeBtn addTarget:self action:@selector(storeTapped) forControlEvents:UIControlEventTouchUpInside];
     _storeBtn.hidden = NSClassFromString(@"MSStoreUI") == nil;
-    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[ title, _info, _storeBtn, _importBtn, _bar, _status ]];   /* no "play from SSD": import only */
+    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[ title, _info, _storeBtn, _importBtn, _ssdBtn, _bar, _status ]];   /* "play from SSD" is back (tester #23: fine on 2.5); reads from it stay throttled */
     st.axis = UILayoutConstraintAxisVertical; st.spacing = 20; st.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:st];
     [NSLayoutConstraint activateConstraints:@[
         [st.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor], [st.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
@@ -1573,6 +1714,7 @@ static NSString *MSGB(uint64_t b) { return [NSString stringWithFormat:@"%.1f GB"
           @"It is copied to this iPhone (about 61 GB). Keep the app open while it copies.\n\n"
           @"You can also copy the \"Cyberpunk 2077\" folder yourself with the Files app into On My iPhone > this app.";
     [_importBtn setTitle:resume ? @"Continue import" : @"Import game…" forState:UIControlStateNormal];
+    _ssdBtn.hidden = resume;
 }
 - (void)importTapped {
     if (_copying) return;
@@ -1834,8 +1976,28 @@ static void MSPaceSet(int fps, NSString *why) {
     g_paceT = t; g_paceFPS = fps;
     MSLogf(@"frame pacing: %@ (%@)", fps > 0 ? [NSString stringWithFormat:@"%d FPS", fps] : @"off", why);
 }
+/* Menus at most 60 FPS. With VSync Off / 120 (what smooth pacing's first run sets) the main menu, pause menu, map and
+ * inventory ran at 120 FPS: logs showed the phone thermal HOT (throttling) 40 s after launch, before a save had even
+ * loaded, so every session started its gameplay already throttled. A menu gains nothing from 120 FPS. While the game
+ * has the pointer free (not gameplay: menus, map, loading screens) CyPort holds it to MenuFPS (macshim.plist, default
+ * 60, 0 = off) when the game's own cap is faster; the screen drops to 60 Hz too. Gameplay keeps the game's / smooth
+ * pacing's frame rate. */
+static _Atomic double g_gameMinDur;
+static double MSMenuCapT(void) {
+    static double t = -1;
+    if (t < 0) { double f = MSCfgD(@"MenuFPS", 60); t = f >= 10 ? 1.0 / f : 0; }
+    return t;
+}
+static double MSPaceNow(void) {                      /* the frame time CyPort holds the game to right now (0 = none) */
+    double T = g_paceT, m = MSMenuCapT();
+    if (m <= 0 || g_pointerLocked || g_inBackground) return T;
+    if (g_gameMinDur >= m - 0.0005) return T;       /* the game's own cap (VSync 60/40/30) is already that slow */
+    return T > m ? T : m;
+}
 static void MSPaceWait(void) {                      /* nextDrawable, on the game's render thread */
-    double T = g_paceT; static __thread uint64_t next;
+    double T = MSPaceNow(); static __thread uint64_t next;
+    static int menu = -1, said; int nowMenu = T > 0 && T != g_paceT;
+    if (nowMenu != menu) { if (menu >= 0 && said++ < 30) MSLogf(@"frame pacing: %@", nowMenu ? [NSString stringWithFormat:@"menu - at most %.0f FPS", 1 / T] : (g_pointerLocked ? @"gameplay - menu cap off" : @"menu cap not needed (the game's own cap is lower)")); menu = nowMenu; }
     if (T <= 0) { next = 0; return; }
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     uint64_t per = (uint64_t)(T * 1e9 * tb.denom / tb.numer), early = (uint64_t)(0.0007 * 1e9 * tb.denom / tb.numer);
@@ -1968,6 +2130,72 @@ static BOOL MSApplySteady30(NSMutableString *txt) {
     return ch;
 }
 static BOOL MSSmoothOn(void);
+/* "Restore defaults" on the start screen (CyPortResetGameGraphics, set by the launcher): at the next Play the game's
+   graphics and display settings go back to the bundled DefaultUserSettings.json (the phone-tuned first-run settings),
+   then the first-run tweaks run again (VSync / FPS cap off for smooth pacing, MetalFX Performance, frame generation off).
+   Audio, controls, key bindings, gameplay, language and subtitles are left alone. Text edits only, group by group
+   (option names repeat across groups, and re-serialising the file made the game reset it - see MSApplyGameSettings). */
+static NSRange MSJSONGroupRange(NSString *t, NSString *group) {            /* the {...} of the group with that group_name */
+    NSRange g = [t rangeOfString:[NSString stringWithFormat:@"\"group_name\"\\s*:\\s*\"%@\"", [NSRegularExpression escapedPatternForString:group]] options:NSRegularExpressionSearch];
+    if (g.location == NSNotFound) return g;
+    NSUInteger n = t.length, stack[64]; int sp = 0; BOOL str = NO, esc = NO; NSUInteger open = NSNotFound; int depth = 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [t characterAtIndex:i];
+        if (str) { if (esc) esc = NO; else if (c == '\\') esc = YES; else if (c == '"') str = NO; continue; }
+        if (i == g.location && open == NSNotFound) { if (!sp) return NSMakeRange(NSNotFound, 0); open = stack[sp - 1]; depth = sp; }
+        if (c == '"') str = YES;
+        else if (c == '{') { if (sp < 64) stack[sp] = i; sp++; }
+        else if (c == '}') { if (open != NSNotFound && sp == depth) return NSMakeRange(open, i - open + 1); sp--; if (sp < 0) return NSMakeRange(NSNotFound, 0); }
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+static int MSResetGameGraphics(NSMutableString *txt) {
+    NSString *dp = [NSBundle.mainBundle pathForResource:@"DefaultUserSettings" ofType:@"json"];
+    NSString *dt = dp ? [NSString stringWithContentsOfFile:dp encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSDictionary *dj = dt ? [NSJSONSerialization JSONObjectWithData:[dt dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+    if (![dj isKindOfClass:NSDictionary.class]) { MSLogf(@"restore defaults: no DefaultUserSettings.json in the app"); return 0; }
+    NSSet *groups = [NSSet setWithArray:@[ @"/graphics/presets", @"/graphics/raytracing", @"/graphics/advanced", @"/graphics/basic", @"/graphics/performance", @"/video/display" ]];
+    NSSet *skip = [NSSet setWithArray:@[ @"Resolution", @"FrameGeneration",              /* written below / by the start screen */
+                                         @"MaxMonitorBrightness", @"MinMonitorBrightness", @"PaperWhiteLevel" ]];   /* HDR calibration: scales differ by version */
+    int n = 0;
+    for (NSDictionary *grp in dj[@"data"]) {
+        NSString *gn = grp[@"group_name"]; if (![groups containsObject:gn]) continue;
+        NSRange ur = MSJSONGroupRange(txt, gn), dr = MSJSONGroupRange(dt, gn);
+        if (ur.location == NSNotFound || dr.location == NSNotFound) continue;
+        NSMutableString *ug = [[txt substringWithRange:ur] mutableCopy], *dg = [[dt substringWithRange:dr] mutableCopy];
+        for (NSDictionary *o in grp[@"options"]) {
+            NSString *name = o[@"name"]; if (![name isKindOfClass:NSString.class] || [skip containsObject:name]) continue;
+            NSString *was = nil;
+            if ([o[@"value"] isKindOfClass:NSString.class]) {
+                if (MSTextSetOption(dg, name, nil, -1, &was) && was) {
+                    NSString *cur = nil; MSTextSetOption(ug, name, nil, -1, &cur);
+                    if (cur && ![cur isEqualToString:was] && MSTextSetOption(ug, name, was, o[@"index"] ? [o[@"index"] integerValue] : -1, NULL)) n++;
+                }
+            } else if (MSTextSetRaw(dg, name, nil, &was) || was) {
+                if (was && MSTextSetRaw(ug, name, was, NULL)) n++;
+            }
+        }
+        [txt replaceCharactersInRange:ur withString:ug];
+    }
+    MSTextSetOption(txt, @"FrameGeneration", @"Off", 0, NULL);
+    MSTextSetRaw(txt, @"FSR3_FrameGeneration", @"false", NULL); MSTextSetRaw(txt, @"MetalFX_FrameGeneration", @"false", NULL);
+    MSLogf(@"restore defaults: %d graphics / display settings back to the phone defaults", n);
+    return n;
+}
+/* Frame generation + smooth pacing: pacing measures the frames the game presents, and with made-up frames in between it
+   judged the game too slow and stepped down to 30 almost at once (user: "very fast to 30"); off, the frame rate is far
+   higher. So when frame generation gets switched ON (start screen switch, or Apple's / FSR3's in the game's menu),
+   "Smooth frame pacing" is turned off - once, on that change: whoever turns pacing back on keeps it.
+   CyPortFGWasOn remembers the last state seen. */
+static void MSFrameGenPacing(BOOL fgOn, const char *where) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    BOOL was = [u boolForKey:@"CyPortFGWasOn"];
+    if (fgOn && !was && MSPref(@"CyPortSmoothPacing", 1) != 0 && !MSConfig()[@"SmoothPacing"]) {
+        [u setBool:NO forKey:@"CyPortSmoothPacing"]; g_smoothStop = YES;
+        MSLogf(@"frame generation switched on (%s) - smooth frame pacing turned off (it can be turned on again on the start screen)", where);
+    }
+    if (fgOn != was) [u setBool:fgOn forKey:@"CyPortFGWasOn"];
+}
 static void MSApplyGameSettings(NSSet *keys) {
     MSWriteStreamingIni();
     /* Only the resolution is written, as a text edit of its "value" (the game is offered only that one mode); the rest of
@@ -1987,7 +2215,12 @@ static void MSApplyGameSettings(NSSet *keys) {
        30), which leaves smooth pacing nothing to do. VSync Off (index 0 of the game's runtime list Off/120/60/40/30) and
        Maximum FPS off: smooth pacing then holds the highest even rate the phone keeps up with. Later launches keep
        whatever the player sets in the game. */
-    if (firstRun && txt && MSSmoothOn()) {
+    BOOL resetGfx = txt && [NSUserDefaults.standardUserDefaults boolForKey:@"CyPortResetGameGraphics"];
+    if (resetGfx) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"CyPortResetGameGraphics"];
+        MSResetGameGraphics(txt); firstChanged = YES;
+    }
+    if ((firstRun || resetGfx) && txt && MSSmoothOn()) {
         BOOL a = MSTextSetOption(txt, @"VSync", @"UI-Settings-Video-QualitySetting-Off", 0, NULL);
         BOOL b = MSTextSetRaw(txt, @"MaximumFPS_OnOff", @"false", NULL);
         if (a || b) { firstChanged = YES; MSLogf(@"first run: VSync Off, Maximum FPS off - smooth frame pacing picks the frame rate"); }
@@ -2006,18 +2239,53 @@ static void MSApplyGameSettings(NSSet *keys) {
             if (m && ![[txt substringWithRange:[m rangeAtIndex:2]] isEqualToString:want]) { [txt replaceCharactersInRange:[m rangeAtIndex:2] withString:want]; changed = YES; }
         }
     }
-    /* once: the Mac build's upscaler names don't match its menu labels - value "FSR2" is MetalFX in the menu and in the
-       engine (the MetalFX scaler is made for it), value "MetalFX" is FSR 3.1. An earlier CyPort (and its first-run
-       template) wrote "MetalFX" meaning MetalFX, so the game ran FSR 3.1. Put it on real MetalFX, Performance. */
-    if (![NSUserDefaults.standardUserDefaults boolForKey:@"CyPortUpscalerNamesFixed"]) {
-        NSString *was = nil;
-        if (MSTextSetOption(txt, @"ResolutionScaling", nil, -1, &was) && [was isEqualToString:@"MetalFX"]) {
-            MSTextSetOption(txt, @"ResolutionScaling", @"FSR2", 1, NULL);
-            MSTextSetOption(txt, @"FSR2", @"Performance", 3, NULL);
-            MSTextSetOption(txt, @"MetalFX", @"Performance", 3, NULL);
-            changed = YES; MSLogf(@"upscaler: was FSR 3.1 (value \"MetalFX\"), now MetalFX Performance (value \"FSR2\")");
+    /* Upscaler: Apple's MetalFX, Performance - on a first start, after "Restore defaults", and once for older installs.
+       The value that means MetalFX differs by version: 2.3.1 has its names swapped (value "FSR2" is MetalFX in its menu
+       and engine, "MetalFX" is FSR 3.1); 2.5 names them right ("MetalFX" = MetalFX: its menu shows MetalFX and the
+       MetalFX scaler is made for it; "FSR2" is FSR). The old one-time fix-up and the first-run template used 2.3.1's
+       names, so 2.5 players got FSR - put back on MetalFX once (CyPortUpscaler25Fixed). */
+    {
+        BOOL swapped = !strncmp(MSGame()->name, "2.31a", 5);
+        NSString *mfx = swapped ? @"FSR2" : @"MetalFX", *fsr = swapped ? @"MetalFX" : @"FSR2";
+        NSInteger mfxIdx = swapped ? 1 : 2;
+        NSUserDefaults *u = NSUserDefaults.standardUserDefaults; NSString *was = nil;
+        MSTextSetOption(txt, @"ResolutionScaling", nil, -1, &was);
+        BOOL force = firstRun || resetGfx;
+        BOOL once = swapped ? ![u boolForKey:@"CyPortUpscalerNamesFixed"] : ![u boolForKey:@"CyPortUpscaler25Fixed"];
+        if (was && (force || (once && [was isEqualToString:fsr])) && (![was isEqualToString:mfx] || force)) {
+            MSTextSetOption(txt, @"ResolutionScaling", mfx, mfxIdx, NULL);
+            MSTextSetOption(txt, mfx, @"Performance", 3, NULL);
+            changed = YES; MSLogf(@"upscaler: Apple MetalFX, Performance (value \"%@\" in %s; was \"%@\")", mfx, MSGame()->name, was);
         }
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"CyPortUpscalerNamesFixed"];
+        [u setBool:YES forKey:swapped ? @"CyPortUpscalerNamesFixed" : @"CyPortUpscaler25Fixed"];
+    }
+    /* start screen "Apple frame generation" on: Apple's MetalFX frame generation switched on in the game too (before,
+       the switch only made the option appear and it still had to be turned on in Graphics). FSR3's goes off - one
+       interpolator at a time. Written as the game saves it: FrameGeneration "MetalFX" (index 2 of Off/FSR3/MetalFX),
+       MetalFX_FrameGeneration true. Switch off: left as the game has it (the option is hidden then anyway). */
+    if (!MSMacOS26On() && txt) {                                  /* switch off: Apple's off in the game too (FSR3 left alone) */
+        NSString *was = nil, *b1 = nil;
+        MSTextSetOption(txt, @"FrameGeneration", nil, -1, &was); MSTextSetRaw(txt, @"MetalFX_FrameGeneration", nil, &b1);
+        BOOL ch = NO;
+        if ([was isEqualToString:@"MetalFX"]) ch |= MSTextSetOption(txt, @"FrameGeneration", @"Off", 0, NULL);
+        if ([b1 isEqualToString:@"true"]) ch |= MSTextSetRaw(txt, @"MetalFX_FrameGeneration", @"false", NULL);
+        if (ch) { changed = YES; MSLogf(@"frame generation: Apple MetalFX switched off in the game's settings (start screen switch off)"); }
+    }
+    if (MSMacOS26On() && txt) {
+        NSString *was = nil, *b1 = nil, *b2 = nil;
+        MSTextSetOption(txt, @"FrameGeneration", nil, -1, &was); MSTextSetRaw(txt, @"MetalFX_FrameGeneration", nil, &b1); MSTextSetRaw(txt, @"FSR3_FrameGeneration", nil, &b2);
+        if (![was isEqualToString:@"MetalFX"] || ![b1 isEqualToString:@"true"] || [b2 isEqualToString:@"true"]) {
+            BOOL a = MSTextSetOption(txt, @"FrameGeneration", @"MetalFX", 2, NULL);
+            BOOL m = MSTextSetRaw(txt, @"MetalFX_FrameGeneration", @"true", NULL);
+            MSTextSetRaw(txt, @"FSR3_FrameGeneration", @"false", NULL);
+            if (a || m) { changed = YES; MSLogf(@"frame generation: Apple MetalFX switched on in the game's settings (was %@, FSR3 %@)", was ?: @"not set", b2 ?: @"-"); }
+            else MSLogf(@"frame generation: the game's settings have no frame generation options yet - set it once in Graphics");
+        }
+    }
+    {   /* frame generation on after the edits above (switch, or set in the game)? then pacing steps aside once */
+        NSString *fg = nil, *f3 = nil, *fa = nil;
+        MSTextSetOption(txt, @"FrameGeneration", nil, -1, &fg); MSTextSetRaw(txt, @"FSR3_FrameGeneration", nil, &f3); MSTextSetRaw(txt, @"MetalFX_FrameGeneration", nil, &fa);
+        MSFrameGenPacing((fg && ![fg isEqualToString:@"Off"]) || [f3 isEqualToString:@"true"] || [fa isEqualToString:@"true"], "at Play");
     }
     if (MSApplyFrameRate(txt)) changed = YES;
     if (MSApplySteady30(txt)) changed = YES;
@@ -2105,7 +2373,7 @@ static NSDictionary *MSRestartSettingsSnapshot(void) {
     NSData *d = [NSData dataWithContentsOfFile:MSUserSettingsPath()]; if (!d) return nil;
     NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil]; if (![j isKindOfClass:NSDictionary.class]) return nil;
     NSSet *watch = [NSSet setWithArray:@[ @"Resolution", @"WindowMode", @"ResolutionScaling", @"MetalFX", @"FSR2", @"FSR3", @"FrameGeneration",
-                                          @"FSR3_FrameGeneration", @"VSync", @"DynamicResolutionScaling", @"TextureQuality",
+                                          @"FSR3_FrameGeneration", @"MetalFX_FrameGeneration", @"VSync", @"DynamicResolutionScaling", @"TextureQuality",
                                           @"MaximumFPS_OnOff", @"MaximumFPS_Value", @"QuickPresets" ]];
     NSMutableDictionary *snap = [NSMutableDictionary dictionary];
     for (NSDictionary *grp in j[@"data"]) if ([grp isKindOfClass:NSDictionary.class]) for (NSDictionary *o in grp[@"options"])
@@ -2123,6 +2391,17 @@ static void MSSyncStartScreenFrom(NSDictionary *v) {
         if (q != NSNotFound) [u setInteger:q forKey:@"MacShimUpQuality"];
     }
     BOOL fg = [v[@"FrameGeneration"] isEqual:@"FSR3"]; [u setBool:fg forKey:@"MacShimFrameGen"];
+    /* Apple frame generation: the start screen switch follows the game's menu - turned off (or switched to FSR3) in the
+       game = switch off; on in the game = switch on. */
+    if (v[@"FrameGeneration"] || v[@"FSR3_FrameGeneration"] || v[@"MetalFX_FrameGeneration"])
+        MSFrameGenPacing((v[@"FrameGeneration"] && ![v[@"FrameGeneration"] isEqual:@"Off"]) || [v[@"FSR3_FrameGeneration"] boolValue] || [v[@"MetalFX_FrameGeneration"] boolValue], "in the game's menu");
+    if (v[@"FrameGeneration"] || v[@"MetalFX_FrameGeneration"]) {
+        BOOL apple = [v[@"FrameGeneration"] isEqual:@"MetalFX"] && [v[@"MetalFX_FrameGeneration"] boolValue];
+        if (apple != (MSPref(@"CyPortAppleFrameGen", 0) != 0)) {
+            [u setBool:apple forKey:@"CyPortAppleFrameGen"];
+            MSLogf(@"Apple frame generation turned %@ in the game - start screen switch set %@", apple ? @"on" : @"off", apple ? @"on" : @"off");
+        }
+    }
     if (v[@"DynamicResolutionScaling"]) [u setBool:[v[@"DynamicResolutionScaling"] boolValue] forKey:@"MacShimDRS"];
     int vs = [v[@"MaximumFPS_OnOff"] boolValue] ? [v[@"MaximumFPS_Value"] intValue] : [v[@"VSync"] intValue];
     if (vs > 0) { int fps = fg ? vs / 2 : vs, best = 0, bd = 1000;
@@ -2144,7 +2423,7 @@ static void MSShowRestartPopup(NSArray *changed) {
     g_restartWin.rootViewController = [MSRestartVC new]; g_restartWin.rootViewController.view.backgroundColor = UIColor.clearColor;
     g_restartWin.hidden = NO;
     NSDictionary *names = @{ @"Resolution": @"resolution", @"WindowMode": @"window mode", @"ResolutionScaling": @"upscaler", @"MetalFX": @"MetalFX quality",
-                             @"FSR2": @"FSR 2 quality", @"FSR3": @"FSR 3 quality", @"FrameGeneration": @"frame generation", @"FSR3_FrameGeneration": @"frame generation",
+                             @"FSR2": @"FSR 2 quality", @"FSR3": @"FSR 3 quality", @"FrameGeneration": @"frame generation", @"FSR3_FrameGeneration": @"frame generation", @"MetalFX_FrameGeneration": @"frame generation",
                              @"VSync": @"FPS limit / VSync", @"DynamicResolutionScaling": @"dynamic resolution", @"TextureQuality": @"texture quality" };
     NSMutableOrderedSet *list = [NSMutableOrderedSet orderedSet]; for (NSString *k in changed) [list addObject:names[k] ?: k];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restart to apply settings"
@@ -2172,6 +2451,9 @@ static void MSWatchGameSettings(void) {
     static NSDate *lastMod;
     void (^check)(void) = ^{
         pending = NO;
+        /* the grace clock starts when the game draws, checked on every tick: it used to start at the first SAVE, so the
+           first change made in the game's menu only moved the baseline and was ignored (no restart popup, no switch sync) */
+        if (g_frames > 60 && !drawingSince) drawingSince = CACurrentMediaTime();
         NSDate *mod = [NSFileManager.defaultManager attributesOfItemAtPath:MSUserSettingsPath() error:nil].fileModificationDate;
         if (mod && lastMod && [mod isEqualToDate:lastMod]) return;         /* not saved again */
         BOOL saved = lastMod != nil; lastMod = mod;
@@ -2180,7 +2462,6 @@ static void MSWatchGameSettings(void) {
             MSLogf(@"game saved its settings (%.0f s after start)%@", CACurrentMediaTime() - t0, d.count ? [@": " stringByAppendingString:[d componentsJoinedByString:@", "]] : @" - nothing that needs a restart"); }
         /* startup grace: the game rewrites (normalises) the file while it loads; until it has drawn for 5 s only
            the baseline moves */
-        if (g_frames > 60 && !drawingSince) drawingSince = CACurrentMediaTime();
         if (!base || !drawingSince || CACurrentMediaTime() - drawingSince < 5) { base = now; return; }
         if (base && g_paceMode > 0 && (![now[@"MaximumFPS_OnOff"] isEqual:base[@"MaximumFPS_OnOff"]] || ![now[@"MaximumFPS_Value"] isEqual:base[@"MaximumFPS_Value"]] || ![now[@"VSync"] isEqual:base[@"VSync"]])) {
             static int said; if (!said++) MSLogf(@"frame rate changed in the game's menu - CyPort keeps pacing at %d FPS (macshim.plist FrameRate)", (int)g_paceFPS);
@@ -2244,6 +2525,7 @@ static void *MSGameThreadMain(void *ready) {
         void (^onPlay)(NSInteger, NSInteger) = ^(NSInteger res, NSInteger ov) {
             [NSUserDefaults.standardUserDefaults setInteger:res forKey:@"MacShimResMode2"];
             [NSUserDefaults.standardUserDefaults setInteger:ov forKey:@"MacShimOverlay"];
+            g_mac26 = -1;                                        /* "Apple frame generation" may have been switched */
             MSApplyGameSettings([NSSet set]);
             if (playAction) playAction();
         };
@@ -2259,6 +2541,8 @@ static void *MSGameThreadMain(void *ready) {
        anything else while one of its blocks is running - GameController, NSOperationQueue.mainQueue observers and
        every dispatch to the main queue would be stuck for the whole game. */
     void (^start)(void) = ^{
+        MSAudioSessionSetup("play");
+        MSLogf(@"Apple frame generation: %@", MSMacOS26On() ? @"on (the game sees macOS 26)" : @"off (the game sees macOS 15.5)");
         /* game on its own thread: start screen "Smooth controls" (CyPortGameThread, default on), plist GameThread */
         id gt = MSConfig()[@"GameThread"]; NSNumber *pref = [NSUserDefaults.standardUserDefaults objectForKey:@"CyPortGameThread"];
         if (gt ? [gt boolValue] : (pref ? pref.boolValue : YES)) {
@@ -2412,6 +2696,11 @@ static void MSLogInstallInfo(void) {
 extern size_t os_proc_available_memory(void);
 static unsigned long long g_realMemBytes;                    /* the phone's real RAM (physicalMemory before the swizzle) */
 static double g_memLimitGB;                                   /* iOS's per-app limit, measured at the first ask */
+/* "Memory headroom" (start screen, CyPortMemoryHeadroom, default off) / plist MemoryHeadroom: the game is told 6 GB of RAM
+   and at most 5 GB for the GPU - the values testers on 12 GB phones (8 GB per-app limit, or 6 GB inside LiveContainer)
+   played long sessions with (#10, #16, #19): Metal recommends 8 GB there, more than iOS lets the app use. MemSizeGB /
+   GPUBudgetGB in the plist still win. */
+static BOOL MSHeadroomOn(void) { id v = MSConfig()[@"MemoryHeadroom"]; return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : MSPref(@"CyPortMemoryHeadroom", 0) != 0; }
 static double MSFitMemSizeGB(void) {
     static double fit = -1;
     if (fit >= 0) return fit;
@@ -2424,18 +2713,53 @@ static double MSFitMemSizeGB(void) {
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return 0;
     g_memLimitGB = (avail + v.phys_footprint) / 1073741824.0;
-    double gb = fmin(fmin(g_memLimitGB + 1.0, MSCfgD(@"MemoryFitMaxGB", 7)), real / 1073741824.0);
+    double gb = fmin(fmin(g_memLimitGB + 1.0, MSCfgD(@"MemoryFitMaxGB", MSHeadroomOn() ? 6 : 7)), real / 1073741824.0);
     gb = fmax(floor(gb * 4) / 4, 4);
     fit = gb;
     MSLogf(@"memory: iOS lets this app use ~%.2f GB of the phone's %.1f GB; the game is told %.2f GB", g_memLimitGB, real / 1073741824.0, gb);
     return fit;
+}
+/* @available(macOS 26, *) in the game -> _availability_version_check({macOS, 26.0}). On iOS dyld only answers for iOS,
+ * so every macOS question came back NO: the game hid Apple's MetalFX frame generation (MTLFXFrameInterpolator, needs
+ * macOS 26) and only offered FSR3's, which is laggy. Since 2025 Apple numbers macOS and iOS alike (26 = 26), so a macOS
+ * question is now asked as the same iOS version; macOS 10-15 count as iOS 13 (always true here). Other platforms pass
+ * through. Start screen "Apple frame generation" (CyPortAppleFrameGen, default OFF) / plist MacOS26 = NO: the old answer. */
+typedef struct { uint32_t platform, version; } MSBuildVersion;
+static int g_mac26 = -1;                       /* -1: read again (at launch, and at PLAY: the switch may have changed) */
+static BOOL MSMacOS26On(void) {
+    int on = g_mac26;
+    if (on < 0) { id v = MSConfig()[@"MacOS26"]; on = [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : MSPref(@"CyPortAppleFrameGen", 0) != 0; g_mac26 = on; }
+    return on;
+}
+bool ms_availability(uint32_t count, MSBuildVersion *versions) __asm("__availability_version_check");
+bool ms_availability(uint32_t count, MSBuildVersion *versions) {
+    static bool (*real)(uint32_t, MSBuildVersion *);
+    if (!real) { void *ls = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD); real = (bool (*)(uint32_t, MSBuildVersion *))dlsym(ls ?: RTLD_DEFAULT, "_availability_version_check");
+                 if ((void *)real == (void *)ms_availability) real = NULL; }
+    if (!real) return false;
+    BOOL anyMac = NO; for (uint32_t i = 0; i < count; i++) if (versions[i].platform == 1) anyMac = YES;
+    if (!anyMac || count > 8) return real(count, versions);           /* the shim's own iOS checks: untouched */
+    static _Thread_local int depth; if (depth) return real(count, versions);
+    depth++; BOOL on = MSMacOS26On(); depth--;
+    if (!on) return real(count, versions);
+    MSBuildVersion v[8]; uint32_t n = count; BOOL mac = NO;
+    for (uint32_t i = 0; i < n; i++) {
+        v[i] = versions[i];
+        if (v[i].platform == 1 /* PLATFORM_MACOS */) {
+            mac = YES; v[i].platform = 2 /* PLATFORM_IOS */;
+            if ((v[i].version >> 16) < 26) v[i].version = 13 << 16;
+        }
+    }
+    bool r = real(n, v);
+    if (mac) { static int said; if (said++ < 12) MSLogf(@"availability: game asked for macOS %u.%u - %@", versions[0].version >> 16, (versions[0].version >> 8) & 0xff, r ? @"yes" : @"no"); }
+    return r;
 }
 int ms_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) __asm("_sysctlbyname");
 int ms_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     NSDictionary *c = MSConfig(); const char *fake = NULL;
     if (!strcmp(name, "machdep.cpu.brand_string")) fake = [(c[@"CPUBrand"] ?: @"Apple M4") UTF8String];
     else if (!strcmp(name, "hw.model"))            fake = [(c[@"Model"] ?: @"Mac16,1") UTF8String];
-    else if (!strcmp(name, "kern.osproductversion")) fake = [(c[@"OSVersion"] ?: @"15.5") UTF8String];
+    else if (!strcmp(name, "kern.osproductversion")) fake = [(c[@"OSVersion"] ?: (MSMacOS26On() ? @"26.5" : @"15.5")) UTF8String];   /* matches the availability answer */
     double memGB = [c[@"MemSizeGB"] doubleValue];             /* MemSizeGB: what hw.memsize reports (engine memory budgets) */
     if (memGB <= 0 && !newp && oldp && oldlenp && !strcmp(name, "hw.memsize")) memGB = MSFitMemSizeGB();
     if (memGB > 0 && !newp && oldp && oldlenp && *oldlenp >= sizeof(uint64_t) && !strcmp(name, "hw.memsize")) {
@@ -2974,6 +3298,13 @@ static char *MSCaseFix(const char *path) {
         return res ? strdup(res.fileSystemRepresentation) : NULL;
     }
 }
+/* For plugins (ArchiveXL): the engine builds paths like archive/mac/mod, the folder is archive/Mac/mod, and iOS
+ * file names are case-sensitive. Writes the existing spelling of path to out (or path itself when nothing differs). */
+__attribute__((visibility("default"))) int MSResolvePathCase(const char *path, char *out, size_t cap) {
+    char *f = MSCaseFix(path); const char *r = f ? f : path;
+    size_t n = strlen(r); int ok = n < cap; if (ok) memcpy(out, r, n + 1);
+    free(f); return ok ? 0 : -1;
+}
 /* path-length audit: REDengine comes from Windows (260-char paths); iOS container paths are ~80 chars longer than
    macOS home paths. Logs every new longest path and anything over 200 chars (first 40). */
 static _Atomic size_t g_maxPath;
@@ -3035,7 +3366,9 @@ FILE *ms_fopen(const char *path, const char *mode) {
  * fails block the IO thread, wait for the volume to come back, open the file again and send that fd's reads and seeks
  * to the new file from then on (the engine keeps its own fd number; dup2 onto it left it EBADF on device). Game-file
  * reads are also throttled to keep the drive's power draw down (macshim.plist: MaxParallelReads, default 1;
- * ReadChunkKB, default 1024; MaxReadMBps, default 120, 0 = no cap). */
+ * ReadChunkKB, default 1024; MaxReadMBps, default 120, 0 = no cap). Every drop seen so far came during the fastest
+ * reading (60-75 MB/s while loading), so after a drop the cap goes down for the rest of the session: DropReadMBps
+ * (default 40, 0 = leave it), then a quarter lower on every further drop, never under 20 MB/s. */
 #define MS_MAXFD 4096
 static char *g_fdPath[MS_MAXFD];                 /* absolute path of game files opened with open(), by fd */
 static off_t g_fdPos[MS_MAXFD];                  /* their file offset, kept by read()/lseek() so it survives a dead fd */
@@ -3043,6 +3376,7 @@ static int g_fdAlt[MS_MAXFD];                    /* replacement fd + 1 after a r
 static os_unfair_lock g_fdLock = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_driveLock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_semaphore_t g_readSlots;
+static _Atomic double g_readRate;                /* game-file read cap in bytes per second, 0 = none (set in ms_read) */
 static UILabel *g_driveBanner;
 static int (*k_close)(int);
 static off_t (*k_lseek)(int, off_t, int);
@@ -3086,6 +3420,7 @@ static char *MSFdPath(int fd) {                  /* malloc'd copy or NULL */
     if (fd < 0 || fd >= MS_MAXFD) return NULL;
     os_unfair_lock_lock(&g_fdLock); char *p = g_fdPath[fd] ? strdup(g_fdPath[fd]) : NULL; os_unfair_lock_unlock(&g_fdLock); return p;
 }
+/* small pill at the top of the screen while the SSD is away: never takes touches, never covers the game */
 static void MSBanner(NSString *text) {
     MSMainAsync(^{
         static UIWindow *w;
@@ -3095,49 +3430,107 @@ static void MSBanner(NSString *text) {
             if (!sc) return;
             w = [[UIWindow alloc] initWithWindowScene:sc]; w.windowLevel = UIWindowLevelAlert + 10; w.userInteractionEnabled = NO;
             w.backgroundColor = UIColor.clearColor; w.rootViewController = [UIViewController new];
+            w.rootViewController.view.userInteractionEnabled = NO; w.rootViewController.view.backgroundColor = UIColor.clearColor;
         }
         w.hidden = NO;
         if (!g_driveBanner) {
-            g_driveBanner = [UILabel new]; g_driveBanner.numberOfLines = 0; g_driveBanner.textAlignment = NSTextAlignmentCenter;
-            g_driveBanner.textColor = UIColor.whiteColor; g_driveBanner.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
-            g_driveBanner.font = [UIFont boldSystemFontOfSize:18]; g_driveBanner.frame = w.bounds;
-            g_driveBanner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            g_driveBanner = [UILabel new]; g_driveBanner.numberOfLines = 2; g_driveBanner.textAlignment = NSTextAlignmentCenter;
+            g_driveBanner.textColor = UIColor.whiteColor; g_driveBanner.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+            g_driveBanner.font = [UIFont boldSystemFontOfSize:13]; g_driveBanner.layer.cornerRadius = 12; g_driveBanner.clipsToBounds = YES;
+            g_driveBanner.userInteractionEnabled = NO;
         }
-        g_driveBanner.text = text; [w addSubview:g_driveBanner];
+        g_driveBanner.text = text;
+        CGSize sz = [g_driveBanner sizeThatFits:CGSizeMake(w.bounds.size.width * 0.6, 60)];
+        CGFloat bw = MIN(sz.width + 28, w.bounds.size.width - 32), bh = sz.height + 12;
+        g_driveBanner.frame = CGRectMake((w.bounds.size.width - bw) / 2, 8, bw, bh);
+        g_driveBanner.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+        [w addSubview:g_driveBanner];
     });
 }
-/* Blocks until the game folder is reachable again (YES) or gives up after ~3 minutes (NO). One thread waits, the rest
- * queue on the lock and return at once when the drive is back. */
-static BOOL MSWaitForDrive(const char *why) {
-    if (!g_external) return NO;
-    pthread_mutex_lock(&g_driveLock);
-    BOOL up = MSDriveUp();
-    if (!up) {
-        static int drops; MSLogf(@"SSD unreachable (%s) - drop #%d, waiting for it to come back", why, ++drops);
-        MSBanner(@"Lost connection to the SSD.\nUnplug it and plug it back in - the game continues when it's back.");
-        double t0 = CACurrentMediaTime();
-        for (int i = 0; !up && CACurrentMediaTime() - t0 < 180; i++) {
-            usleep(250000);
-            if (i % 8 == 7) @autoreleasepool {              /* every 2 s: the volume may remount under a new path */
-                NSURL *u = MSResolveBookmark();
-                if (u && ![u.path isEqualToString:g_root]) {
-                    MSLogf(@"game folder moved: %@ -> %@", g_root, u.path);
-                    NSString *old = g_root; g_scopedURL = u; g_root = u.path; chdir(u.path.fileSystemRepresentation);
-                    os_unfair_lock_lock(&g_fdLock);
-                    size_t ol = strlen(old.fileSystemRepresentation);
-                    for (int fd = 0; fd < MS_MAXFD; fd++) if (g_fdPath[fd] && !strncmp(g_fdPath[fd], old.fileSystemRepresentation, ol)) {
-                        char *np = NULL; asprintf(&np, "%s%s", u.path.fileSystemRepresentation, g_fdPath[fd] + ol); free(g_fdPath[fd]); g_fdPath[fd] = np;
-                    }
-                    os_unfair_lock_unlock(&g_fdLock);
-                }
-            }
-            up = MSDriveUp();
+/* Is the game folder reachable? Asked on a helper thread with a time limit: while a half-mounted SSD hangs, stat and
+ * bookmark calls can block in userfsd for good, which used to freeze the waiter (and keep the banner up forever).
+ * `resolve` also re-resolves the bookmark, since a replugged SSD can mount under a new path and needs fresh access.
+ * Only one check runs at a time; a stuck one counts as "not back". */
+static _Atomic int g_driveCheckBusy;
+static __thread int t_driveCheck;                                /* set on the check helper: its own IO must never wait */
+static BOOL MSDriveUpTimed(BOOL resolve, double timeout) {
+    if (g_driveCheckBusy) return NO;
+    g_driveCheckBusy = 1;
+    __block _Atomic int up = 0; __block NSURL *found = nil; dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        t_driveCheck = 1;
+        @autoreleasepool {
+            NSURL *u = resolve ? MSResolveBookmark() : nil;
+            if (u) found = u;
+            up = MSDriveUp() || (u && MSLooksLikeGameFolder(u.path));
         }
-        MSLogf(up ? @"SSD back after %.1f s" : @"SSD still gone after %.0f s - giving up", CACurrentMediaTime() - t0);
-        MSBanner(nil);
-    }
-    pthread_mutex_unlock(&g_driveLock);
+        t_driveCheck = 0; g_driveCheckBusy = 0; dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) return NO;
+    NSURL *u = found;
+    if (u && ![u.path isEqualToString:g_root]) {                /* remounted under a new path: move every tracked fd over */
+        MSLogf(@"game folder moved: %@ -> %@", g_root, u.path);
+        NSString *old = g_root; g_scopedURL = u; g_root = u.path; chdir(u.path.fileSystemRepresentation);
+        os_unfair_lock_lock(&g_fdLock);
+        size_t ol = strlen(old.fileSystemRepresentation);
+        for (int fd = 0; fd < MS_MAXFD; fd++) if (g_fdPath[fd] && !strncmp(g_fdPath[fd], old.fileSystemRepresentation, ol)) {
+            char *np = NULL; asprintf(&np, "%s%s", u.path.fileSystemRepresentation, g_fdPath[fd] + ol); free(g_fdPath[fd]); g_fdPath[fd] = np;
+        }
+        os_unfair_lock_unlock(&g_fdLock);
+        up = MSDriveUp();
+    } else if (u) g_scopedURL = u;                               /* same path, fresh sandbox access after a replug */
     return up;
+}
+/* Blocks until the game folder is reachable again. The polling runs on its own user-initiated thread: the engine's
+ * streaming IO threads ask for background QoS, which a hot phone throttles so hard that a wait loop on them once went
+ * 95 s without a single check (no "still away", no "back", banner stuck). Game threads that hit the drop just sleep on
+ * g_driveCond until the watcher says the drive is back. No time limit: the engine treats a failed read as fatal, and the
+ * game keeps running on what it already loaded meanwhile, so waiting is always better than giving up. */
+static pthread_cond_t g_driveCond = PTHREAD_COND_INITIALIZER;
+static int g_driveAway; static unsigned g_driveBackGen;          /* both under g_driveLock */
+static void *MSDriveWatcher(void *arg) {
+    pthread_setname_np("CyPort SSD watcher");
+    double t0 = CACurrentMediaTime(), lastLog = t0; BOOL up = NO;
+    for (int i = 0; !up; i++) {
+        usleep(500000);
+        up = MSDriveUpTimed(i % 4 == 3, 3);                      /* every 2 s also re-resolve the bookmark */
+        if (!up && CACurrentMediaTime() - lastLog >= 15) {
+            lastLog = CACurrentMediaTime();
+            MSLogf(@"SSD still away after %.0f s%s", lastLog - t0, g_driveCheckBusy ? " (the drive isn't answering at all)" : "");
+        }
+    }
+    MSLogf(@"SSD back after %.1f s", CACurrentMediaTime() - t0);
+    MSBanner(@"SSD reconnected");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if ([g_driveBanner.text isEqualToString:@"SSD reconnected"]) MSBanner(nil);
+    });
+    pthread_mutex_lock(&g_driveLock); g_driveAway = 0; g_driveBackGen++; pthread_cond_broadcast(&g_driveCond); pthread_mutex_unlock(&g_driveLock);
+    return NULL;
+}
+static BOOL MSWaitForDrive(const char *why) {
+    if (!g_external || t_driveCheck) return NO;
+    pthread_mutex_lock(&g_driveLock);
+    if (!g_driveAway) {
+        if (MSDriveUpTimed(NO, 3)) { pthread_mutex_unlock(&g_driveLock); return YES; }
+        static int drops; MSLogf(@"SSD unreachable (%s) - drop #%d, waiting for it to come back", why, ++drops);
+        { double d = MSCfgD(@"DropReadMBps", 40) * 1048576.0, cur = g_readRate, nr = cur;
+          if (d > 0) nr = drops == 1 ? (cur > 0 ? MIN(cur, d) : d) : MAX(20 * 1048576.0, (cur > 0 ? cur : d) * 0.75);
+          if (d > 0 && nr != cur) { g_readRate = nr; MSLogf(@"SSD reads slowed to %.0f MB/s for this session (was %@)", nr / 1048576.0,
+                                                    cur > 0 ? [NSString stringWithFormat:@"%.0f MB/s", cur / 1048576.0] : @"no cap"); } }
+        MSBanner(@"SSD disconnected - reconnecting…\nIf it stays, unplug it and plug it back in.");
+        g_driveAway = 1;
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INITIATED, 0);
+        pthread_t t; int e = pthread_create(&t, &a, MSDriveWatcher, NULL); pthread_attr_destroy(&a);
+        if (e) {                                                 /* no thread: watch from here (it takes the lock itself) */
+            MSLogf(@"SSD watcher thread failed (%s) - waiting on this thread", strerror(e));
+            pthread_mutex_unlock(&g_driveLock); MSDriveWatcher(NULL); return YES;
+        }
+    }
+    unsigned gen = g_driveBackGen;
+    while (g_driveBackGen == gen) pthread_cond_wait(&g_driveCond, &g_driveLock);
+    pthread_mutex_unlock(&g_driveLock);
+    return YES;
 }
 /* open a tracked game file again at `off` and route the fd's IO to it */
 static BOOL MSReopenFd(int fd, off_t off) {
@@ -3554,12 +3947,16 @@ static NSString *MSRenderWidthReport(void) {
     if (!n || !out) return nil;
     return [NSString stringWithFormat:@"render size: %ld-%ld px wide, avg %ld (%.0f-%.0f %%, avg %.0f %% of %ld)", lo, hi, sum / n, 100.0 * lo / out, 100.0 * hi / out, 100.0 * sum / n / out, out];
 }
+static IMP g_fxEnc;
+static void ms_fxEncode(id self, SEL c, id cb) { MSPassMergeFlush(cb); ((void (*)(id, SEL, id))g_fxEnc)(self, c, cb); }
 static id ms_fxNew(id self, SEL c, id dev) {
     id r = ((id (*)(id, SEL, id))g_fxNew)(self, c, dev);
     if (r) {
         g_fxOutW = (long)[[self valueForKey:@"outputWidth"] unsignedLongValue];
         Method m = class_getInstanceMethod(object_getClass(r), @selector(setInputContentWidth:));
         if (m && method_getImplementation(m) != (IMP)ms_fxSetW) { IMP o = method_setImplementation(m, (IMP)ms_fxSetW); if (!g_fxSetW) g_fxSetW = o; }
+        Method en = class_getInstanceMethod(object_getClass(r), @selector(encodeToCommandBuffer:));   /* pass merge: no held pass under MetalFX's own encoders */
+        if (en && method_getImplementation(en) != (IMP)ms_fxEncode) { IMP o = method_setImplementation(en, (IMP)ms_fxEncode); if (!g_fxEnc) g_fxEnc = o; }
     }
     static int n; if (n++ < 6) MSLogf(@"MetalFX: temporal scaler %@ (input %lux%lu -> output %lux%lu)", r ? @"created" : @"FAILED",
         [[self valueForKey:@"inputWidth"] unsignedLongValue], [[self valueForKey:@"inputHeight"] unsignedLongValue],
@@ -3632,8 +4029,11 @@ static BOOL MSSmoothOn(void) {
     return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : MSPref(@"CyPortSmoothPacing", 1) != 0;
 }
 static void MSSmoothFrame(double tOut) {                 /* render thread, after every nextDrawable */
-    static int on = -1; if (on < 0) on = MSSmoothOn(); if (!on || g_paceMode > 0 || g_inBackground) return;
+    static int on = -1; if (on < 0) on = MSSmoothOn();
+    if (g_smoothStop && on) { on = 0; if (g_paceMode <= 0) MSPaceSet(0, @"smooth pacing off: frame generation is on"); }
+    if (!on || g_paceMode > 0 || g_inBackground) return;
     static double last, winStart, probeAt, backoff = 20; static int n, late, step, top, probing, probeFrom, probeWins, badWins;
+    if (MSPaceNow() != g_paceT) { last = 0; winStart = 0; n = late = 0; return; }   /* menu cap in charge: nothing to measure */
     int maxHz = (int)lround(g_fps); if (maxHz < 60) maxHz = 60;
     double gd = g_gameMinDur; int cap = gd > 0 ? (int)lround(1 / gd) : maxHz; if (cap > maxHz) cap = maxHz;
     static const int steps[] = { 120, 60, 40, 30 };
@@ -3674,7 +4074,7 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
     if (step != was || (step >= cap) != (g_paceT <= 0)) MSPaceSet(step >= cap ? 0 : step, why ?: @"smooth pacing");
 }
 static id ms_nextDrawable(id self, SEL _cmd) {
-    if (self == g_mirrorLayer) return ((id (*)(id, SEL))g_origNextDrawable)(self, _cmd);
+    if (self == g_mirrorLayer || self == g_overlayLayer /* CET overlay */) return ((id (*)(id, SEL))g_origNextDrawable)(self, _cmd);
     MSPaceWait(); g_frames++;
     MSLowLatencyLayer(self);
     if (g_mirrorOn && [(CAMetalLayer *)self framebufferOnly]) [(CAMetalLayer *)self setFramebufferOnly:NO];  /* the mirror copies from it */
@@ -3782,8 +4182,19 @@ static NSString *ms_productCategory(GCController *self, SEL _cmd) {
     if (self == g_vpad) return GCProductCategoryXboxOne;
     NSString *c = ((NSString *(*)(id, SEL))g_origCategory)(self, _cmd);
     static int spoof = -1; if (spoof < 0) spoof = MSCfgD(@"RealPadCategory", 1) != 0;
-    if (!spoof || self.isSnapshot || !self.extendedGamepad || [c isEqualToString:GCProductCategoryXboxOne] ||
-        [c isEqualToString:GCProductCategoryDualShock4] || [c isEqualToString:GCProductCategoryDualSense]) return c;
+    if (!spoof || self.isSnapshot || !self.extendedGamepad || [c isEqualToString:GCProductCategoryXboxOne]) return c;
+    if ([c isEqualToString:GCProductCategoryDualShock4] || [c isEqualToString:GCProductCategoryDualSense]) {
+        /* Third-party pads that present themselves as a DualSense / DualShock 4 (GameSir X3 Pro: "GameSir-X3 Pro",
+         * DualSense) make the game send DualSense haptics - a stream of fine updates their plain rumble motors turn
+         * into constant erratic buzzing - and show PlayStation glyphs. Only a real Sony pad keeps its category.
+         * FakeSonyAsXbox = NO leaves such pads as they report themselves. */
+        static int fake = -1; if (fake < 0) fake = MSCfgD(@"FakeSonyAsXbox", 1) != 0;
+        NSString *v = self.vendorName ?: @"";
+        BOOL sony = !v.length || [v isEqualToString:@"Wireless Controller"];
+        for (NSString *k in @[@"DualSense", @"DUALSHOCK", @"Sony"])
+            if ([v rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) sony = YES;
+        if (!fake || sony) return c;
+    }
     static NSString *said; if (![said isEqualToString:c]) { said = c; MSLogf(@"controller: '%@' (%@) is shown to the game as an Xbox controller", self.vendorName, c); }
     return GCProductCategoryXboxOne;
 }
@@ -3802,6 +4213,7 @@ static id ms_extendedGamepad(GCController *self, SEL _cmd) {
  * them (unless GameController already did within 30 ms). */
 static NSMapTable *g_padHandlers, *g_padFired;           /* element -> game's handler, element -> last time it ran */
 static BOOL g_realHandlerSeen;                            /* the game has hooked up a real controller (set a handler on it) */
+static _Atomic long long g_vbGameRan;                     /* the game's handlers on on-screen buttons ran (pressed) */
 static BOOL MSIsPadObject(id o) {
     if (!g_pad || !o) return NO;
     if (o == g_pad) return YES;
@@ -3845,7 +4257,7 @@ static void MSInputReport(void) {                     /* main thread */
     g_llGpuWaited = 0; g_llGpuWaitSum = 0;
     if (rep > 0 && g_ptN) MSLogf(@"controller: %lld inputs, reached the game avg %.1f ms (max %.1f ms) after the controller sent them",
                                  g_ptN, 1000 * g_ptSum / g_ptN, 1000 * g_ptMax);
-    if (rep > 0) MSFxReport();
+    if (rep > 0) { MSFxReport(); MSRumReport(); }
     rep = now; g_llFrames = g_llWaited = g_llTimeouts = 0; g_llWaitSum = g_llWaitMax = 0; g_ptN = 0; g_ptSum = g_ptMax = 0;
 }
 /* Sticks and analog triggers, coalesced per game frame (DK Bananza / Mario Kart World only ever hand the game a
@@ -3856,25 +4268,79 @@ static void MSInputReport(void) {                     /* main thread */
  * element's handler runs once, with the newest value. Presses and releases (buttons, d-pad, a trigger crossing its
  * press point) still go through at once, in order, right after the analog values pending before them.
  * PadCoalesce = NO turns it off. The on-screen controller's sticks go the same way (MSPadSetStick). */
-@interface MSCoSlot : NSObject { @public __weak id el; id handler; int kind; BOOL pressed; long long pressPoll; NSMutableOrderedSet *els; } @end
+/* el is strong: it used to be __weak and read back nil for real controllers' elements (tester log #15: "N stick/trigger
+   reports, 0 handed to the game" - every coalesced stick/trigger value was dropped). element -> handler -> slot -> element
+   is a cycle, but a controller's elements live as long as the controller anyway. */
+@interface MSCoSlot : NSObject { @public id el; id handler; int kind; BOOL pressed, analog; long long pressPoll; float lx, ly; NSMutableOrderedSet *els; } @end
 @implementation MSCoSlot @end
-static NSMutableOrderedSet<MSCoSlot *> *g_coDirty;           /* main thread */
-static long long g_coIn, g_coOut;
+static NSMutableOrderedSet<MSCoSlot *> *g_coDirty;           /* game thread */
+static long long g_coIn, g_coOut, g_coPolled;
+static _Atomic long long g_gcSent[3], g_gcArrived;     /* g_gcArrived: any thread, before the hop to the game thread */                        /* reports GameController delivered: buttons, triggers, sticks */
+static NSHashTable<MSCoSlot *> *g_coAll;                     /* every analog slot of a real controller (weak) */
 static BOOL MSCoalesceOn(void) { static int on = -1; if (on < 0) on = MSCfgD(@"PadCoalesce", 1) != 0; return on; }
+/* Pads in Switch mode (Switch Pro Controller / Joy-Con; GameSir X5 Lite "_S", tester #21) never delivered a stick report
+   while coalescing was on - buttons fine, sticks dead - and work with PadCoalesce = NO. A connected Switch-category pad
+   gets its handlers as they are (like PadCoalesce = NO); other pads keep coalescing. Setting PadCoalesce in the plist
+   (YES or NO) decides for every pad. */
+static BOOL MSCoalesceForRealPad(void) {
+    if (!MSCoalesceOn()) return NO;
+    if (MSConfig()[@"PadCoalesce"]) return YES;
+    NSArray *all = g_origControllers ? ((NSArray *(*)(id, SEL))g_origControllers)(GCController.class, @selector(controllers)) : GCController.controllers;
+    for (GCController *c in all) {
+        if (c == g_vpad || c.isSnapshot) continue;
+        NSString *cat = g_origCategory ? ((NSString *(*)(id, SEL))g_origCategory)(c, @selector(productCategory)) : c.productCategory;
+        if ([cat rangeOfString:@"Switch" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cat rangeOfString:@"Joy-Con" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            static int said; if (!said++) MSLogf(@"controller: '%@' (%@) is a Switch-mode pad - its sticks go to the game without coalescing", c.vendorName, cat);
+            return NO;
+        }
+    }
+    return YES;
+}
 static void MSCoRun(MSCoSlot *s) {
     id e = s->el; if (!e) return;
     g_coOut++;
     switch (s->kind) {
-        case 0: { GCControllerButtonInput *b = e; ((void (^)(id, float, BOOL))s->handler)(b, b.value, b.isPressed); break; }
-        case 1: { GCControllerDirectionPad *d = e; ((void (^)(id, float, float))s->handler)(d, d.xAxis.value, d.yAxis.value); break; }
-        case 2: { GCControllerAxisInput *a = e; ((void (^)(id, float))s->handler)(a, a.value); break; }
+        case 0: { GCControllerButtonInput *b = e; float v = b.value; s->lx = v; ((void (^)(id, float, BOOL))s->handler)(b, v, b.isPressed); break; }
+        case 1: { GCControllerDirectionPad *d = e; float x = d.xAxis.value, y = d.yAxis.value; s->lx = x; s->ly = y; ((void (^)(id, float, float))s->handler)(d, x, y); break; }
+        case 2: { GCControllerAxisInput *a = e; float v = a.value; s->lx = v; ((void (^)(id, float))s->handler)(a, v); break; }
         default: { NSArray *els = s->els.array; [s->els removeAllObjects]; for (id x in els) ((void (^)(id, id))s->handler)(e, x); break; }
     }
 }
-static void MSPadFlushReal(void) {                           /* main thread */
-    if (!g_coDirty.count) return;
-    NSArray *d = g_coDirty.array; [g_coDirty removeAllObjects];
-    for (MSCoSlot *s in d) MSCoRun(s);
+/* Sticks and triggers are also read straight from the controller once per frame: tester reports + every log since
+   coalescing went in showed no stick/trigger report ever reaching the game thread (sticks and triggers dead, buttons
+   fine) - so the game no longer depends on GameController's per-report callbacks for them. A value that changed since
+   the game last got it is handed over, whatever did or didn't arrive through the callbacks. */
+static void MSPadPollReal(void) {
+    NSArray *all; @synchronized (g_coAll) { all = g_coAll.allObjects; }
+    for (MSCoSlot *s in all) {
+        id e = s->el; if (!e) continue;
+        switch (s->kind) {
+            case 0: {
+                GCControllerButtonInput *b = e; BOOL p = b.isPressed; float v = b.value;
+                if (p != s->pressed) { s->pressed = p; if (p) s->pressPoll = g_pollNo; [g_coDirty removeObject:s]; g_coPolled++; MSCoRun(s); }
+                else if (fabsf(v - s->lx) > 0.002f) { [g_coDirty removeObject:s]; g_coPolled++; MSCoRun(s); }
+                break;
+            }
+            case 1: {
+                GCControllerDirectionPad *d = e;
+                if (fabsf(d.xAxis.value - s->lx) > 0.002f || fabsf(d.yAxis.value - s->ly) > 0.002f) { [g_coDirty removeObject:s]; g_coPolled++; MSCoRun(s); }
+                break;
+            }
+            case 2: {
+                GCControllerAxisInput *a = e;
+                if (fabsf(a.value - s->lx) > 0.002f) { [g_coDirty removeObject:s]; g_coPolled++; MSCoRun(s); }
+                break;
+            }
+        }
+    }
+}
+static void MSPadFlushReal(void) {                           /* game thread, once per event poll */
+    if (g_coDirty.count) {
+        NSArray *d = g_coDirty.array; [g_coDirty removeAllObjects];
+        for (MSCoSlot *s in d) MSCoRun(s);
+    }
+    if (g_coAll.count && MSCfgD(@"PadPoll", 1) != 0) MSPadPollReal();
 }
 static void MSCoMark(MSCoSlot *s) { if (!g_coDirty) g_coDirty = [NSMutableOrderedSet orderedSet]; g_coIn++; [g_coDirty addObject:s]; }
 static BOOL MSCoAnalogEl(id el) {                            /* a value without a press: stick, axis */
@@ -3884,10 +4350,21 @@ static BOOL MSCoAnalogEl(id el) {                            /* a value without 
 static id MSCoWrap(id self, id handler, BOOL timing) {
     id real = [handler copy];
     MSCoSlot *s = [MSCoSlot new]; s->el = self; s->handler = real;
+    BOOL analogEl = [(GCControllerElement *)self isAnalog] || [self isKindOfClass:GCControllerAxisInput.class];
+    if (analogEl && ![self isKindOfClass:GCExtendedGamepad.class]) {   /* sticks, triggers, axes: also polled per frame */
+        if ([self isKindOfClass:GCControllerButtonInput.class]) { s->pressed = [(GCControllerButtonInput *)self isPressed]; s->lx = [(GCControllerButtonInput *)self value]; }
+        else if ([self isKindOfClass:GCControllerDirectionPad.class]) { s->lx = [(GCControllerDirectionPad *)self xAxis].value; s->ly = [(GCControllerDirectionPad *)self yAxis].value; }
+        else if ([self isKindOfClass:GCControllerAxisInput.class]) s->lx = [(GCControllerAxisInput *)self value];
+        if (!g_coAll) g_coAll = [NSHashTable weakObjectsHashTable];
+        @synchronized (g_coAll) { [g_coAll addObject:s]; }
+        objc_setAssociatedObject(self, (void *)&g_coAll, s, OBJC_ASSOCIATION_RETAIN);   /* lives as long as the element */
+    }
     if ([self isKindOfClass:GCControllerButtonInput.class]) {
         s->kind = 0; s->pressed = [(GCControllerButtonInput *)self isPressed];
         BOOL analog = [(GCControllerElement *)self isAnalog];            /* triggers */
+        s->analog = analog;
         return ^(GCControllerButtonInput *b, float v, BOOL p) {
+            g_gcSent[analog ? 1 : 0]++;
             if (timing) MSPadTiming();
             if (!MSOnGameThread()) { ((void (^)(id, float, BOOL))real)(b, v, p); return; }
             if (analog && p == s->pressed) { MSCoMark(s); return; }
@@ -3903,6 +4380,7 @@ static id MSCoWrap(id self, id handler, BOOL timing) {
     if ([self isKindOfClass:GCControllerDirectionPad.class]) {
         s->kind = 1; BOOL analog = [(GCControllerElement *)self isAnalog];   /* thumbsticks; the d-pad isn't */
         return ^(GCControllerDirectionPad *d, float x, float y) {
+            g_gcSent[analog ? 2 : 0]++;
             if (timing) MSPadTiming();
             if (!MSOnGameThread()) { ((void (^)(id, float, float))real)(d, x, y); return; }
             if (analog) { MSCoMark(s); return; }
@@ -3912,6 +4390,7 @@ static id MSCoWrap(id self, id handler, BOOL timing) {
     if ([self isKindOfClass:GCControllerAxisInput.class]) {
         s->kind = 2;
         return ^(GCControllerAxisInput *a, float v) {
+            g_gcSent[2]++;
             if (timing) MSPadTiming();
             if (!MSOnGameThread()) { ((void (^)(id, float))real)(a, v); return; }
             MSCoMark(s);
@@ -3939,6 +4418,7 @@ static void ms_setValueChangedHandler(id self, SEL _cmd, id handler) {
     IMP orig = NULL;
     for (int i = 0; i < 4; i++) if (g_vchHooked[i] && [self isKindOfClass:g_vchHooked[i]]) { orig = g_origSetVCH[i]; break; }
     if (handler && !MSIsPadObject(self)) g_realHandlerSeen = YES;
+    if (g_coAll) objc_setAssociatedObject(self, (void *)&g_coAll, nil, OBJC_ASSOCIATION_RETAIN);   /* old per-frame poll slot: the game's old handler is gone */
     static int n; if (n++ < 40) MSLogf(@"game set a gamepad handler on %@%@", NSStringFromClass([self class]), MSIsPadObject(self) ? @" (on-screen controller)" : @"");
     id h = handler;
     if (handler && MSIsPadObject(self)) {
@@ -3946,14 +4426,14 @@ static void ms_setValueChangedHandler(id self, SEL _cmd, id handler) {
         @synchronized (g_padHandlers) { [g_padHandlers setObject:real forKey:self]; }
         __weak id weakSelf = self;
         if ([self isKindOfClass:GCControllerButtonInput.class])
-            h = ^(GCControllerButtonInput *b, float v, BOOL p) { @synchronized (g_padHandlers) { [g_padFired setObject:@(CACurrentMediaTime()) forKey:weakSelf]; } ((void (^)(id, float, BOOL))real)(b, v, p); };
+            h = ^(GCControllerButtonInput *b, float v, BOOL p) { if (p) g_vbGameRan++; @synchronized (g_padHandlers) { [g_padFired setObject:@(CACurrentMediaTime()) forKey:weakSelf]; } ((void (^)(id, float, BOOL))real)(b, v, p); };
         else if ([self isKindOfClass:GCControllerDirectionPad.class])
             h = ^(GCControllerDirectionPad *d, float x, float y) { @synchronized (g_padHandlers) { [g_padFired setObject:@(CACurrentMediaTime()) forKey:weakSelf]; } ((void (^)(id, float, float))real)(d, x, y); };
         else if ([self isKindOfClass:GCControllerAxisInput.class])
             h = ^(GCControllerAxisInput *a, float v) { @synchronized (g_padHandlers) { [g_padFired setObject:@(CACurrentMediaTime()) forKey:weakSelf]; } ((void (^)(id, float))real)(a, v); };
         else
             h = ^(id g, GCControllerElement *el) { @synchronized (g_padHandlers) { [g_padFired setObject:@(CACurrentMediaTime()) forKey:weakSelf]; } ((void (^)(id, id))real)(g, el); };
-    } else if (handler && MSCoalesceOn()) {                       /* a real controller: newest stick value once per frame */
+    } else if (handler && MSCoalesceForRealPad()) {              /* a real controller: newest stick value once per frame */
         h = MSCoWrap(self, handler, MSCfgD(@"PadTiming", 0) != 0);
         NSArray *all = g_origControllers ? ((NSArray *(*)(id, SEL))g_origControllers)(GCController.class, @selector(controllers)) : GCController.controllers;
         for (GCController *c in all) MSPadNoGestureDelay(c);       /* the game hooks up a controller: ~21 calls, cheap */
@@ -3969,11 +4449,11 @@ static void ms_setValueChangedHandler(id self, SEL _cmd, id handler) {
     if (h && g_offMain) {                                        /* GameController calls on the main thread: hand over */
         id inner = [h copy];
         if ([self isKindOfClass:GCControllerButtonInput.class])
-            h = ^(GCControllerButtonInput *b, float v, BOOL p) { if (MSOnGameThread()) ((void (^)(id, float, BOOL))inner)(b, v, p); else MSGameAsync(^{ ((void (^)(id, float, BOOL))inner)(b, v, p); }); };
+            h = ^(GCControllerButtonInput *b, float v, BOOL p) { g_gcArrived++; if (MSOnGameThread()) ((void (^)(id, float, BOOL))inner)(b, v, p); else MSGameAsync(^{ ((void (^)(id, float, BOOL))inner)(b, v, p); }); };
         else if ([self isKindOfClass:GCControllerDirectionPad.class])
-            h = ^(GCControllerDirectionPad *d, float x, float y) { if (MSOnGameThread()) ((void (^)(id, float, float))inner)(d, x, y); else MSGameAsync(^{ ((void (^)(id, float, float))inner)(d, x, y); }); };
+            h = ^(GCControllerDirectionPad *d, float x, float y) { g_gcArrived++; if (MSOnGameThread()) ((void (^)(id, float, float))inner)(d, x, y); else MSGameAsync(^{ ((void (^)(id, float, float))inner)(d, x, y); }); };
         else if ([self isKindOfClass:GCControllerAxisInput.class])
-            h = ^(GCControllerAxisInput *a, float v) { if (MSOnGameThread()) ((void (^)(id, float))inner)(a, v); else MSGameAsync(^{ ((void (^)(id, float))inner)(a, v); }); };
+            h = ^(GCControllerAxisInput *a, float v) { g_gcArrived++; if (MSOnGameThread()) ((void (^)(id, float))inner)(a, v); else MSGameAsync(^{ ((void (^)(id, float))inner)(a, v); }); };
         else
             h = ^(id g, GCControllerElement *el) { if (MSOnGameThread()) ((void (^)(id, id))inner)(g, el); else MSGameAsync(^{ ((void (^)(id, id))inner)(g, el); }); };
     }
@@ -4019,17 +4499,35 @@ static void MSPadFlushVpad(void) {
     NSArray *d = g_vpadDirty.array; [g_vpadDirty removeAllObjects];
     for (GCControllerElement *el in d) MSPadNotify(el);
 }
+static void MSPadMirrorGeneric(void); static void MSFIReport(void);
+static _Atomic long long g_vbNil, g_vbPress, g_vbNoHandler;
 static void MSPadFlushCoalesced(void) {
+    MSPadMirrorGeneric(); MSFIReport();
     MSPadFlushVpad(); MSPadFlushReal();
     static double rep; double now = CACurrentMediaTime();
     if (now - rep < 30) return;
-    if (rep > 0 && g_coIn) MSLogf(@"controller: %lld stick/trigger reports in 30 s, %lld handed to the game (newest per frame)", g_coIn, g_coOut);
-    rep = now; g_coIn = g_coOut = 0;
+    long long gb = g_gcSent[0], gt = g_gcSent[1], gs = g_gcSent[2], ga = g_gcArrived;
+    if (rep > 0 && (g_coIn || g_coOut || gb || gt || gs || ga))
+        MSLogf(@"controller: in 30 s %lld callbacks from GameController; on the game thread %lld button, %lld trigger, %lld stick reports; %lld stick/trigger reports reached the game thread, %lld values handed to the game (%lld found by the per-frame read), %lu analog inputs watched",
+               ga, gb, gt, gs, g_coIn, g_coOut, g_coPolled, (unsigned long)g_coAll.count);
+    if (rep > 0 && (g_vbPress || g_vbNil || g_vbGameRan))
+        MSLogf(@"touch pad: in 30 s %lld on-screen button presses handed to the game (%lld with no game handler), %lld touches on a button with no element; GameController ran the game's button handlers %lld times (pressed)",
+               (long long)g_vbPress, (long long)g_vbNoHandler, (long long)g_vbNil, (long long)g_vbGameRan);
+    g_vbPress = g_vbNoHandler = g_vbNil = 0; g_vbGameRan = 0;
+    rep = now; g_coIn = g_coOut = g_coPolled = 0; g_gcSent[0] = g_gcSent[1] = g_gcSent[2] = 0; g_gcArrived = 0;
 }
 static NSMapTable *g_vbPressPoll;                           /* on-screen button -> poll it was pressed in */
+/* on-screen buttons, counted for the 30 s controller line (tester: sticks fine, buttons did nothing) */
+static void MSPadButtonTrace(GCControllerButtonInput *b, float v) {          /* game thread */
+    if (v > 0) g_vbPress++;
+    if (v <= 0) return;
+    id h, gh; @synchronized (g_padHandlers) { h = [g_padHandlers objectForKey:b]; gh = [g_padHandlers objectForKey:g_pad]; }
+    if (!h && !gh) g_vbNoHandler++;
+}
 static void MSPadSetButton(GCControllerButtonInput *b, float v) {
-    if (!b) return;
+    if (!b) { if (v > 0) g_vbNil++; return; }
     if (!MSOnGameThread()) { MSGameAsync(^{ MSPadSetButton(b, v); }); return; }    /* touches: main thread -> the game's */
+    MSPadButtonTrace(b, v);
     if (!g_vbPressPoll) g_vbPressPoll = [NSMapTable weakToStrongObjectsMapTable];
     if (v == 0 && [[g_vbPressPoll objectForKey:b] longLongValue] == g_pollNo && g_pollNo) {   /* a tap within one frame */
         MSPadHoldRelease(^{ if (b.value != 0 && [[g_vbPressPoll objectForKey:b] longLongValue] < g_pollNo) { [b setValue:0]; MSPadFlushVpad(); MSPadNotify(b); } });
@@ -4077,8 +4575,51 @@ static void MSLookFlushStick(double dt) {
 }
 static BOOL MSRealControllerConnected(void) {
     NSArray *all = g_origControllers ? ((NSArray *(*)(id, SEL))g_origControllers)(GCController.class, @selector(controllers)) : GCController.controllers;
-    for (GCController *c in all) if (!c.isSnapshot) return YES;
+    for (GCController *c in all) if (!c.isSnapshot && c.extendedGamepad) return YES;   /* others: bridged, see below */
     return NO;
+}
+/* Controllers iOS doesn't give a standard gamepad profile (some generic USB / Bluetooth HID pads: physicalInputProfile
+   only, no extendedGamepad) - the game only reads extendedGamepads, so it never saw them, and they used to withdraw the
+   on-screen pad too. Their buttons and sticks now drive the on-screen controller, once per frame. */
+static GCController *MSGenericPad(void) {
+    static __weak GCController *pad; static double checked;
+    double now = CACurrentMediaTime();
+    if (now - checked < 1) return pad;
+    checked = now;
+    NSArray *all = g_origControllers ? ((NSArray *(*)(id, SEL))g_origControllers)(GCController.class, @selector(controllers)) : GCController.controllers;
+    GCController *found = nil;
+    for (GCController *c in all) if (!c.isSnapshot && !c.extendedGamepad && c.physicalInputProfile.buttons.count >= 4) { found = c; break; }
+    if (found != pad) {
+        if (found) MSLogf(@"controller: %@ (%@) has no standard gamepad profile - its %lu buttons / %lu sticks drive the on-screen controller",
+                          found.vendorName, found.productCategory, (unsigned long)found.physicalInputProfile.buttons.count, (unsigned long)found.physicalInputProfile.dpads.count);
+        else if (pad) MSLogf(@"controller: generic controller gone");
+        pad = found;
+    }
+    return pad;
+}
+static void MSPadSetButton(GCControllerButtonInput *b, float v);
+static void MSPadSetStick(GCControllerDirectionPad *d, float x, float y);
+static void MSPadMirrorGeneric(void) {                       /* game thread, once per event poll */
+    if (!g_pad || g_realPad) return;
+    GCController *c = MSGenericPad(); if (!c) return;
+    GCPhysicalInputProfile *p = c.physicalInputProfile;
+    NSDictionary<NSString *, GCControllerButtonInput *> *bs = p.buttons;
+    struct { __unsafe_unretained NSString *n; __unsafe_unretained GCControllerButtonInput *to; } map[] = {
+        { GCInputButtonA, g_pad.buttonA }, { GCInputButtonB, g_pad.buttonB }, { GCInputButtonX, g_pad.buttonX }, { GCInputButtonY, g_pad.buttonY },
+        { GCInputLeftShoulder, g_pad.leftShoulder }, { GCInputRightShoulder, g_pad.rightShoulder },
+        { GCInputLeftTrigger, g_pad.leftTrigger }, { GCInputRightTrigger, g_pad.rightTrigger },
+        { GCInputLeftThumbstickButton, g_pad.leftThumbstickButton }, { GCInputRightThumbstickButton, g_pad.rightThumbstickButton },
+        { GCInputButtonMenu, g_pad.buttonMenu }, { GCInputButtonOptions, g_pad.buttonOptions },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) {
+        GCControllerButtonInput *from = bs[map[i].n]; if (!from || !map[i].to) continue;
+        float v = from.value; if (map[i].to.value != v) MSPadSetButton(map[i].to, v);
+    }
+    NSDictionary<NSString *, GCControllerDirectionPad *> *ds = p.dpads;
+    GCControllerDirectionPad *ls = ds[GCInputLeftThumbstick], *rs = ds[GCInputRightThumbstick], *dp = ds[GCInputDirectionPad];
+    if (ls) MSPadSetStick(g_pad.leftThumbstick, ls.xAxis.value, ls.yAxis.value);
+    if (rs) MSPadSetStick(g_pad.rightThumbstick, rs.xAxis.value, rs.yAxis.value);
+    if (dp) MSPadSetStick(g_pad.dpad, dp.xAxis.value, dp.yAxis.value);
 }
 /* controller only (see MSDispatch): on while a real controller is connected, unless switched off */
 static BOOL MSKBMWithController(void) {
@@ -4208,7 +4749,7 @@ static void MSAnnounceEarlyPads(void) {
         MSLogf(@"controller: told the game about %@ at start (it was connected before the game started)", c.vendorName);
     }
 }
-typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* Edit: ✎ opens the layout editor; Tool: − + ↺ ✓ in it */
+typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MSCtlOverlay /* "CET": opens CET's overlay */ } MSCtlKind;   /* Edit: ✎ opens the layout editor; Tool: − + ↺ ✓ in it */
 @interface MSCtl : NSObject
 @property MSCtlKind kind; @property CGPoint center; @property CGFloat r; @property(copy) NSString *label;
 @property(weak) GCControllerButtonInput *button; @property int dpadX, dpadY; @property NSInteger key; @property(strong) CAShapeLayer *shape; @property(strong) CATextLayer *text;
@@ -4218,7 +4759,7 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
 
 @interface MSPadView : UIView @end
 @implementation MSPadView {
-    NSMutableArray<MSCtl *> *_ctls; BOOL _hiddenByUser, _shown; CADisplayLink *_link; CGSize _laidOut;
+    NSMutableArray<MSCtl *> *_ctls; BOOL _hiddenByUser, _shown; CADisplayLink *_link; CGSize _laidOut; MSKeyInput *_keyInput;
     UITouch *_moveTouch, *_lookTouch; NSMutableArray<UITouch *> *_lookOld; CGPoint _moveOrigin, _lookLast; CGVector _lookAccum; double _lookT, _lookMoved; float _lookX, _lookY;
     CAShapeLayer *_stickBase, *_stickKnob; float _lookSpeed;
     CGPoint _lHome, _rHome; UITouch *_rTouch; CAShapeLayer *_rBase, *_rKnob; int _wasd;
@@ -4226,6 +4767,15 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
     NSMapTable<UITouch *, MSCtl *> *_faceOf; CGPoint _faceC; CGFloat _faceGap, _faceR;   /* A/B/X/Y as one control */
     CGPoint _lookC; UIImpactFeedbackGenerator *_tap; BOOL _tapOn;
     BOOL _editing, _force, _selStick; MSCtl *_sel; UITouch *_dragT; CGPoint _dragOff;   /* touch layout editor */
+    BOOL _ovOnly; int _ovState;      /* CET overlay: only "CET" (and the keyboard button while it is open) on screen */
+}
+/* CET overlay: is this control off the screen? "CET" exists once CET asked for it (MSOverlaySetToggleHandler). While
+   the overlay is open, or the pad is hidden for a controller or mouse, only "CET" is left - plus the keyboard button
+   while the overlay is open. */
+- (BOOL)msCtlHidden:(MSCtl *)c {
+    if (c.kind == MSCtlOverlay && !g_ovToggle) return YES;
+    if (_ovOnly) return !(c.kind == MSCtlOverlay || (c.kind == MSCtlKeyboard && g_ovCapture));
+    return c.kind == MSCtlTool ? !_editing : (c.kind != MSCtlToggle && _hiddenByUser);
 }
 /* a short tap on each press, like DK Bananza's pad (start screen "Touch vibration", CyPortTouchHaptics) */
 - (void)msFeel { if (!_tapOn) return; [_tap impactOccurredWithIntensity:0.6]; [_tap prepare]; }
@@ -4290,6 +4840,9 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
     }
     MSCtl *t = [MSCtl new]; t.kind = MSCtlToggle; t.label = @"🎮"; [_ctls addObject:t];
     MSCtl *ed = [MSCtl new]; ed.kind = MSCtlEdit; ed.label = @"✎"; [_ctls addObject:ed];
+    MSCtl *kb = [MSCtl new]; kb.kind = MSCtlKeyboard; kb.label = @"⌨"; [_ctls addObject:kb];
+    _keyInput = [[MSKeyInput alloc] initWithFrame:CGRectMake(0, 0, 1, 1)]; [self addSubview:_keyInput];
+    { MSCtl *ov = [MSCtl new]; ov.kind = MSCtlOverlay; ov.label = @"CET"; [_ctls addObject:ov]; g_ovKeyInput = _keyInput; }   /* CET overlay */
     for (NSString *l in @[ @"−", @"+", @"↺", @"✓" ]) { MSCtl *x = [MSCtl new]; x.kind = MSCtlTool; x.label = l; [_ctls addObject:x]; }
     for (MSCtl *c in _ctls) {
         c.shape = [CAShapeLayer layer]; c.shape.lineWidth = 1.5; [self.layer addSublayer:c.shape];
@@ -4361,6 +4914,8 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
     {   /* the layout editor's own buttons, then the player's saved layout for this screen size (✎ editor) */
         NSMutableDictionary *m = [pos mutableCopy]; CGFloat top = MAX(self.safeAreaInsets.top, 8);
         m[@"✎"] = @[ @(S.width / 2), @(top + 58 + MS_PAD_OVERLAY_H), @15 ];
+        m[@"⌨"] = @[ @(S.width / 2 + 45), @(top + 58 + MS_PAD_OVERLAY_H), @15 ];
+        m[@"CET"] = @[ @(S.width / 2 - 45), @(top + 58 + MS_PAD_OVERLAY_H), @15 ];          /* CET overlay */
         NSArray *tools = @[ @"−", @"+", @"↺", @"✓" ];
         for (NSUInteger i = 0; i < tools.count; i++) m[tools[i]] = @[ @(S.width / 2 - 105 + 70 * (double)i), @(S.height / 2), @24 ];
         NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:[self msLayoutKey]];
@@ -4455,11 +5010,11 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
 - (void)msDrawStick:(CAShapeLayer *)b knob:(CAShapeLayer *)k at:(CGPoint)p offset:(CGPoint)o r:(CGFloat)r {
     b.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(p.x - r, p.y - r, 2 * r, 2 * r)].CGPath;
     CGFloat kr = r * 0.4; k.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(p.x + o.x - kr, p.y + o.y - kr, 2 * kr, 2 * kr)].CGPath;
-    b.hidden = k.hidden = _hiddenByUser;
+    b.hidden = k.hidden = _hiddenByUser || _ovOnly;
 }
 - (BOOL)msNear:(CGPoint)p to:(CGPoint)c r:(CGFloat)r { CGFloat dx = p.x - c.x, dy = p.y - c.y; return dx * dx + dy * dy <= r * r; }
 - (void)msPaint:(MSCtl *)c {
-    BOOL on = c.touch != nil, hide = c.kind == MSCtlTool ? !_editing : (c.kind != MSCtlToggle && _hiddenByUser);
+    BOOL on = c.touch != nil, hide = [self msCtlHidden:c];
     c.shape.hidden = c.text.hidden = hide;
     c.shape.fillColor = [UIColor colorWithWhite:1 alpha:on ? 0.45 : c.kind == MSCtlTool ? 0.3 : 0.12].CGColor;
     c.shape.strokeColor = (c == _sel ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithWhite:1 alpha:_editing ? 0.8 : 0.4]).CGColor;
@@ -4468,7 +5023,8 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
 }
 - (MSCtl *)msCtlAt:(CGPoint)p {
     for (MSCtl *c in _ctls) {
-        if (_hiddenByUser && c.kind != MSCtlToggle) continue;
+        if ([self msCtlHidden:c]) continue;                         /* CET overlay */
+        if (_hiddenByUser && c.kind != MSCtlToggle && !_ovOnly) continue;
         if (c.kind == MSCtlTool && !_editing) continue;
         if (_editing && c.kind == MSCtlToggle) continue;             /* no hiding the pad while editing it */
         CGFloat dx = p.x - c.center.x, dy = p.y - c.center.y, r = c.r + 8;
@@ -4479,6 +5035,7 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
 /* empty screen: in gameplay it's ours (stick / camera); in menus it falls through to the game as a mouse click */
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     if (self.hidden) return nil;
+    if (_ovOnly) return [self msCtlAt:p] ? self : nil;          /* CET overlay: everything else goes to the game view */
     if (_editing) return self;                                  /* the editor gets every touch; the game none */
     if ([self msCtlAt:p] || [self msInFace:p]) return self;
     if (_hiddenByUser) return nil;
@@ -4518,6 +5075,13 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
     for (UITouch *t in ts) {
         CGPoint p = [t locationInView:self]; MSCtl *c = [self msCtlAt:p];
         if (c.kind == MSCtlEdit) { [self msFeel]; [self msSetEditing:YES]; return; }
+        if (c.kind == MSCtlOverlay) { [self msFeel]; void (*fn)(void) = g_ovToggle; if (fn) fn(); continue; }   /* CET overlay */
+        if (c.kind == MSCtlKeyboard) {
+            [self msFeel];
+            if (_keyInput.isFirstResponder) [_keyInput resignFirstResponder]; else [_keyInput becomeFirstResponder];
+            MSLogf(@"touch pad: iPhone keyboard %@", _keyInput.isFirstResponder ? @"shown" : @"hidden");
+            continue;
+        }
         if (c && c.kind == MSCtlToggle) {
             _hiddenByUser = !_hiddenByUser; [CATransaction begin]; [CATransaction setDisableActions:YES];
             for (MSCtl *x in _ctls) [self msPaint:x];
@@ -4638,6 +5202,18 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool } MSCtlKind;   /* 
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
 - (void)msTick:(CADisplayLink *)l {
     BOOL want = g_frames > 60 && !(g_vpad ? g_realPad : MSRealControllerConnected()) && !g_gcmCount;
+    {   /* CET overlay: its button stays when the pad is hidden; the pad's controls go while the overlay is open */
+        BOOL only = g_ovToggle && (g_ovCapture || !want); int st = (g_ovToggle ? 1 : 0) | (only ? 2 : 0) | (g_ovCapture ? 4 : 0);
+        if (st != _ovState) {
+            if (only != _ovOnly) { if (_editing) [self msSetEditing:NO]; [self msReleaseAll]; }
+            _ovOnly = only; _ovState = st;
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            for (MSCtl *x in _ctls) [self msPaint:x];
+            _stickBase.hidden = _stickKnob.hidden = _hiddenByUser || _ovOnly; if (_ovOnly) _rBase.hidden = _rKnob.hidden = YES;
+            [CATransaction commit];
+        }
+        want = want || only;
+    }
     if (want != _shown) { _shown = want; self.hidden = !want; if (want) MSLogf(@"touch controls shown"); else { if (_editing) [self msSetEditing:NO]; [self msReleaseAll]; } }
     if (!want) return;
     [self msLayout];
@@ -4815,12 +5391,15 @@ static void MSTrigResetPad(GCController *c) {                    /* main thread:
 static void MSTrigAllOff(void) {                                 /* main thread */
     for (id t in g_trigSeen.allObjects) MSTrigWant(t, (MSTrigFx){ 0 });
 }
+static NSHashTable *g_phoneEngines; static BOOL MSPhoneRumbleOn(void);
+static id MSPhoneLock(void) { static id l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSObject new]; }); return l; }
 typedef struct { const void *player; float last; double at; } MSRumState;
 static MSRumState g_rum[4]; static os_unfair_lock g_rumLock = OS_UNFAIR_LOCK_INIT;
 static IMP g_origRumble;
 static void ms_rumble(id self, SEL _cmd, id engine, float level, __strong id *player) {
     g_rumAsked++; if (!NSThread.isMainThread) g_fxOffMain++;
-    if (!MSRumbleOn()) {                                         /* switched off: just stop what may still be running */
+    BOOL phone = NO; @synchronized (MSPhoneLock()) { phone = engine && [g_phoneEngines containsObject:engine]; }
+    if (phone ? !MSPhoneRumbleOn() : !MSRumbleOn()) {                /* the phone's engine follows "Phone vibration" */                                         /* switched off: just stop what may still be running */
         if (player && *player) { ((void (*)(id, SEL, id, float, __strong id *))g_origRumble)(self, _cmd, engine, 0, player); g_rumSent++; }
         return;
     }
@@ -4866,6 +5445,192 @@ static void MSHookControllerEffects(void) {                      /* main thread,
     MSLogf(@"controller effects: vibration %@, adaptive triggers %@", MSRumbleOn() ? @"on" : @"off", MSTriggersOn() ? @"on" : @"off");
 }
 
+/* ---------------------------------------------------------------- phone rumble (touch controls)
+ * The game rumbles a controller through GameController + CoreHaptics: controller.haptics -> createEngineWithLocality:
+ * -> a CHHapticEngine it plays its own patterns on (2.5: Haptics_internal m_hapticsEngine / m_hapticsPlayer; 2.3.1:
+ * ControllerObserver). The on-screen controller is a snapshot with no haptics, so with touch controls nothing rumbled.
+ * Now the on-screen controller's haptics hand out engines on the PHONE's Taptic Engine: the game's own rumble
+ * (explosions, gunfire, crashes) plays on the phone, as on a controller. A real controller takes over from the
+ * on-screen one (the game then rumbles that controller) and the phone engines are stopped. Start screen "Phone
+ * vibration" (CyPortPhoneRumble, default on) / plist PhoneRumble = NO: off. */
+static BOOL MSPhoneRumbleOn(void) { id v = MSConfig()[@"PhoneRumble"]; return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : MSPref(@"CyPortPhoneRumble", 1) != 0; }
+/* g_phoneEngines (declared above): engines handed to the game (weak) */
+@interface MSPhoneHaptics : NSObject @end
+@implementation MSPhoneHaptics
+- (NSSet *)supportedLocalities { return [NSSet setWithObjects:GCHapticsLocalityDefault, GCHapticsLocalityAll, GCHapticsLocalityHandles, GCHapticsLocalityLeftHandle, GCHapticsLocalityRightHandle, nil]; }
+- (id)createEngineWithLocality:(NSString *)locality {
+    static void *ch; if (!ch) ch = dlopen("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics", RTLD_LAZY);
+    Class E = NSClassFromString(@"CHHapticEngine"); if (!E) return nil;
+    id caps = [E respondsToSelector:@selector(capabilitiesForHardware)] ? ((id (*)(id, SEL))objc_msgSend)(E, @selector(capabilitiesForHardware)) : nil;
+    if (caps && ![[caps valueForKey:@"supportsHaptics"] boolValue]) { MSLogf(@"phone rumble: this phone has no Taptic Engine"); return nil; }
+    NSError *e = nil;
+    id eng = ((id (*)(id, SEL, NSError **))objc_msgSend)([E alloc], NSSelectorFromString(@"initAndReturnError:"), &e);
+    if (!eng) { MSLogf(@"phone rumble: no haptic engine (%@)", e.localizedDescription); return nil; }
+    [eng setValue:@YES forKey:@"autoShutdownEnabled"];          /* idles down between effects: saves battery */
+    [eng setValue:@YES forKey:@"playsHapticsOnly"];
+    __weak id weng = eng;
+    [eng setValue:^{ id x = weng; if (x) ((void (*)(id, SEL, id))objc_msgSend)(x, NSSelectorFromString(@"startWithCompletionHandler:"), nil); } forKey:@"resetHandler"];
+    @synchronized (MSPhoneLock()) { if (!g_phoneEngines) g_phoneEngines = [NSHashTable weakObjectsHashTable]; [g_phoneEngines addObject:eng]; }
+    static int n; if (n++ < 4) MSLogf(@"phone rumble: the game's rumble (%@) plays on the phone", locality);
+    return eng;
+}
+@end
+static void MSPhoneRumbleStopAll(void) {
+    NSArray *es; @synchronized (MSPhoneLock()) { es = g_phoneEngines.allObjects; }
+    for (id e in es) ((void (*)(id, SEL, id))objc_msgSend)(e, NSSelectorFromString(@"stopWithCompletionHandler:"), nil);
+    if (es.count) MSLogf(@"phone rumble: stopped (a controller took over)");
+}
+static IMP g_origHaptics;
+/* ---------------------------------------------------------------- controller rumble, 2.5 (CoreHaptics level)
+ * 2.5 has no ControllerObserver (the 2.3.1 limiter above never ran): it makes a CHHapticEngine per controller
+ * (controller.haptics -> createEngineWithLocality:) and drives pattern players with sendParameters:atTime:error: from
+ * its game thread, every frame. Each call is a Bluetooth report to the controller: they queued up behind each other,
+ * so rumble came late, and a stop waited behind old intensity updates - rumble ran on too long (tester + user report).
+ * Now, for players on a controller's engine only:
+ *  - all calls go to one serial queue per player, off the game thread (a slow Bluetooth send no longer stalls a frame);
+ *  - intensity / sharpness updates are coalesced: only the newest one goes out, at most ~30 a second, a change to or
+ *    from zero at once;
+ *  - start / stop are sent at once, in order, and a stop drops any update still waiting;
+ *  - times are "now" (CHHapticTimeImmediate): a time in the engine's future made effects start late.
+ * "Controller vibration" off: nothing is sent (starts and updates). PadRumbleLimit = NO: the game's calls pass unchanged. */
+@interface MSRumPlayer : NSObject { @public id params; BOOL want, queued; double lastAt; float lastI; dispatch_queue_t q; } @end
+@implementation MSRumPlayer @end
+static char g_padEngineKey, g_padPlayerKey;
+static IMP g_oCreateEngine, g_oCreatePlayer, g_oCreateAdvPlayer;
+typedef struct { Class c; IMP send, start, stop; } MSRumCls;           /* each player class keeps its own originals */
+static MSRumCls g_rumCls[8]; static int g_rumClsN;
+static MSRumCls *MSRumOrig(id o) {                                    /* per object: the first original of each method up the chain */
+    static _Thread_local MSRumCls r; r = (MSRumCls){ 0 }; BOOL any = NO;
+    for (Class c = object_getClass(o); c; c = class_getSuperclass(c))
+        for (int i = 0; i < g_rumClsN; i++) if (g_rumCls[i].c == c) {
+            if (!r.send) r.send = g_rumCls[i].send; if (!r.start) r.start = g_rumCls[i].start; if (!r.stop) r.stop = g_rumCls[i].stop; any = YES; }
+    return any ? &r : NULL;
+}
+static _Atomic long long g_prAsked, g_prSent;
+static BOOL MSPadRumbleLimitOn(void) { static int on = -1; if (on < 0) on = MSCfgD(@"PadRumbleLimit", 1) != 0; return on; }
+static float MSRumIntensity(NSArray *params, BOOL *has) {
+    static NSString *ik; if (!ik) { NSString *__strong *k = (NSString *__strong *)dlsym(RTLD_DEFAULT, "CHHapticDynamicParameterIDHapticIntensityControl"); ik = k ? *k : @"HapticIntensityControl"; }
+    float v = 0; *has = NO;
+    if ([params isKindOfClass:NSArray.class]) for (id p in params) if ([[p valueForKey:@"parameterID"] isEqual:ik]) { v = [[p valueForKey:@"value"] floatValue]; *has = YES; }
+    return v;
+}
+static void MSRumSendNow(id player, MSRumPlayer *st) {          /* on st->q */
+    id ps = st->params; st->want = NO; if (!ps) return;
+    if (!MSRumbleOn()) return;                                   /* "Controller vibration" off: nothing goes out */
+    BOOL has; st->lastI = MSRumIntensity(ps, &has); st->lastAt = CACurrentMediaTime(); g_prSent++;
+    NSError *e = nil; ((BOOL (*)(id, SEL, id, double, NSError **))MSRumOrig(player)->send)(player, NSSelectorFromString(@"sendParameters:atTime:error:"), ps, 0, &e);
+}
+static void MSRumPump(id player, MSRumPlayer *st) {             /* on st->q */
+    if (!st->want) { st->queued = NO; return; }
+    BOOL has; float i = MSRumIntensity(st->params, &has);
+    double wait = 1 / 30.0 - (CACurrentMediaTime() - st->lastAt);
+    BOOL edge = has && ((i <= 0.001f) != (st->lastI <= 0.001f));  /* starts or stops: no waiting */
+    if (wait > 0 && !edge) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), st->q, ^{ MSRumPump(player, st); });
+        return;
+    }
+    st->queued = NO; MSRumSendNow(player, st);
+}
+static BOOL ms_rumSendParams(id self, SEL _cmd, id params, double t, NSError **err) {
+    MSRumPlayer *st = objc_getAssociatedObject(self, &g_padPlayerKey);
+    MSRumCls *oc = MSRumOrig(self); if (!oc || !oc->send) return NO;
+    if (!st) return ((BOOL (*)(id, SEL, id, double, NSError **))oc->send)(self, _cmd, params, t, err);   /* phone / not ours */
+    g_prAsked++;
+    static int n; if (n++ < 6) { BOOL h; MSLogf(@"controller rumble: game update intensity %.2f at time %.3f (%@ thread)", MSRumIntensity(params, &h), t, NSThread.isMainThread ? @"main" : @"game"); }
+    id wself = self;   /* strong: weak refs to some framework objects read back nil */
+    dispatch_async(st->q, ^{
+        id pl = wself; if (!pl) return;
+        st->params = params; st->want = YES;
+        if (!st->queued) { st->queued = YES; MSRumPump(pl, st); }
+    });
+    return YES;
+}
+static BOOL ms_rumStartAt(id self, SEL _cmd, double t, NSError **err) {
+    MSRumPlayer *st = objc_getAssociatedObject(self, &g_padPlayerKey);
+    MSRumCls *oc = MSRumOrig(self); if (!oc || !oc->start) return NO; IMP startImp = oc->start;
+    if (!st) return ((BOOL (*)(id, SEL, double, NSError **))oc->start)(self, _cmd, t, err);
+    static int n; if (n++ < 4) MSLogf(@"controller rumble: game starts an effect at time %.3f - sent now", t);
+    id wself = self;   /* strong: weak refs to some framework objects read back nil */
+    dispatch_async(st->q, ^{ id pl = wself; if (!pl) return; NSError *e = nil;
+        if (MSRumbleOn()) ((BOOL (*)(id, SEL, double, NSError **))startImp)(pl, _cmd, 0, &e); });
+    return YES;
+}
+static BOOL ms_rumStopAt(id self, SEL _cmd, double t, NSError **err) {
+    MSRumPlayer *st = objc_getAssociatedObject(self, &g_padPlayerKey);
+    MSRumCls *oc = MSRumOrig(self); if (!oc || !oc->stop) return NO; IMP stopImp = oc->stop;
+    if (!st) return ((BOOL (*)(id, SEL, double, NSError **))oc->stop)(self, _cmd, t, err);
+    id wself = self;   /* strong: weak refs to some framework objects read back nil */
+    dispatch_async(st->q, ^{ id pl = wself; if (!pl) return; NSError *e = nil;
+        st->want = NO; st->lastI = 0;                             /* updates still waiting are dropped */
+        ((BOOL (*)(id, SEL, double, NSError **))stopImp)(pl, _cmd, 0, &e); });
+    return YES;
+}
+static void MSRumHookPlayerClass(Class c) {
+    static NSMutableSet *done; if (!done) done = [NSMutableSet set];
+    @synchronized (done) {
+        if (!c || [done containsObject:c] || g_rumClsN >= 8) return; [done addObject:c];
+        /* only methods this class has itself; an inherited one is covered when its own class is hooked */
+        MSRumCls rc = { c, NULL, NULL, NULL };
+        unsigned n = 0; Method *own = class_copyMethodList(c, &n);
+        for (unsigned i = 0; i < n; i++) {
+            SEL sl = method_getName(own[i]);
+            if (sl == NSSelectorFromString(@"sendParameters:atTime:error:")) rc.send = method_setImplementation(own[i], (IMP)ms_rumSendParams);
+            else if (sl == NSSelectorFromString(@"startAtTime:error:")) rc.start = method_setImplementation(own[i], (IMP)ms_rumStartAt);
+            else if (sl == NSSelectorFromString(@"stopAtTime:error:")) rc.stop = method_setImplementation(own[i], (IMP)ms_rumStopAt);
+        }
+        free(own);
+        if (!rc.send && !rc.start && !rc.stop) { Class sup = class_getSuperclass(c); [done removeObject:c]; MSRumHookPlayerClass(sup); return; }
+        g_rumCls[g_rumClsN++] = rc;
+        MSLogf(@"controller rumble: limiting %@", NSStringFromClass(c));
+    }
+}
+static id MSRumMarkPlayer(id engine, id player) {
+    if (!player || !objc_getAssociatedObject(engine, &g_padEngineKey)) return player;
+    MSRumPlayer *st = [MSRumPlayer new]; st->q = dispatch_queue_create("controller-rumble", DISPATCH_QUEUE_SERIAL); st->lastI = 0;
+    objc_setAssociatedObject(player, &g_padPlayerKey, st, OBJC_ASSOCIATION_RETAIN);
+    MSRumHookPlayerClass(object_getClass(player));
+    return player;
+}
+static id ms_createPlayer(id self, SEL _cmd, id pattern, NSError **err) {
+    return MSRumMarkPlayer(self, ((id (*)(id, SEL, id, NSError **))g_oCreatePlayer)(self, _cmd, pattern, err));
+}
+static id ms_createAdvPlayer(id self, SEL _cmd, id pattern, NSError **err) {
+    return MSRumMarkPlayer(self, ((id (*)(id, SEL, id, NSError **))g_oCreateAdvPlayer)(self, _cmd, pattern, err));
+}
+static id ms_createEngine(id self, SEL _cmd, NSString *loc) {
+    id e = ((id (*)(id, SEL, id))g_oCreateEngine)(self, _cmd, loc);
+    if (!e) return e;
+    objc_setAssociatedObject(e, &g_padEngineKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    static NSMutableSet *done; if (!done) done = [NSMutableSet set];
+    Class c = object_getClass(e);
+    @synchronized (done) { if (![done containsObject:c]) { [done addObject:c]; Method m;
+        if ((m = class_getInstanceMethod(c, NSSelectorFromString(@"createPlayerWithPattern:error:")))) g_oCreatePlayer = method_setImplementation(m, (IMP)ms_createPlayer);
+        if ((m = class_getInstanceMethod(c, NSSelectorFromString(@"createAdvancedPlayerWithPattern:error:")))) g_oCreateAdvPlayer = method_setImplementation(m, (IMP)ms_createAdvPlayer); } }
+    static int n; if (n++ < 4) MSLogf(@"controller rumble: the game made a rumble engine on the controller (%@)", loc);
+    return e;
+}
+static void MSRumHookHapticsObject(id h) {                       /* a real controller's GCDeviceHaptics */
+    if (!h || !MSPadRumbleLimitOn() || [h isKindOfClass:MSPhoneHaptics.class]) return;
+    static Class done; Class c = object_getClass(h); if (c == done) return;
+    Method m = class_getInstanceMethod(c, @selector(createEngineWithLocality:));
+    if (m && method_getImplementation(m) != (IMP)ms_createEngine) { g_oCreateEngine = method_setImplementation(m, (IMP)ms_createEngine); done = c; }
+}
+static void MSRumReport(void) {
+    static long long a, sn; if (g_prAsked == a) return;
+    MSLogf(@"controller rumble: %lld updates from the game, %lld sent to the controller (newest only, <= 30/s)", g_prAsked - a, g_prSent - sn);
+    a = g_prAsked; sn = g_prSent;
+}
+static id ms_haptics(GCController *self, SEL _cmd) {
+    if (self == g_vpad) {
+        if (g_realPad || !MSPhoneRumbleOn()) return nil;
+        static MSPhoneHaptics *ph; if (!ph) ph = [MSPhoneHaptics new];
+        return ph;
+    }
+    id h = g_origHaptics ? ((id (*)(id, SEL))g_origHaptics)(self, _cmd) : nil;
+    MSRumHookHapticsObject(h);
+    return h;
+}
+
 static void MSTouchPadCreate(UIWindowScene *sc) {                 /* main thread, before the game's main() */
     MSAutoKeys();
     if ([MSConfig()[@"TouchControls"] isEqual:@NO]) return;
@@ -4889,6 +5654,9 @@ static void MSTouchPadCreate(UIWindowScene *sc) {                 /* main thread
         g_origExtGamepad = method_setImplementation(eg, (IMP)ms_extendedGamepad);
         Method pp = class_getInstanceMethod(GCController.class, @selector(physicalInputProfile));
         if (pp) g_origPhys = method_setImplementation(pp, (IMP)ms_physicalInputProfile);
+        Method hp = class_getInstanceMethod(GCController.class, @selector(haptics));
+        if (hp) g_origHaptics = method_setImplementation(hp, (IMP)ms_haptics);
+        MSLogf(@"phone rumble: %@", MSPhoneRumbleOn() ? @"on with touch controls" : @"off (Phone vibration switch)");
         Method cur = class_getClassMethod(GCController.class, @selector(current));
         if (cur) g_origCurrent = method_setImplementation(cur, (IMP)ms_current);
     }
@@ -4909,6 +5677,7 @@ static void MSTouchPadCreate(UIWindowScene *sc) {                 /* main thread
             [g_pad.leftThumbstick setValueForXAxis:0 yAxis:0]; [g_pad.rightThumbstick setValueForXAxis:0 yAxis:0]; [g_pad.dpad setValueForXAxis:0 yAxis:0];
             [NSNotificationCenter.defaultCenter postNotificationName:(real ? GCControllerDidDisconnectNotification : GCControllerDidConnectNotification) object:g_vpad];
             MSLogf(real ? @"real controller connected: on-screen controller withdrawn" : @"real controller gone: on-screen controller back");
+            if (real) MSPhoneRumbleStopAll();
         };
         for (NSString *n in @[ GCControllerDidConnectNotification, GCControllerDidDisconnectNotification ])
             [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *x) {
@@ -4986,6 +5755,51 @@ static void MSMirrorFrame(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d) {
         g_mirrorOn = NO;
     }
 }
+/* GPU breakdown (read only, only during the GPU sampler's 1 s every 30 s): render passes per frame and how many
+   attachments they load from / store to memory. On the phone's tile-based GPU every load/store of a whole image is
+   memory traffic; a Mac build doesn't care. Command buffer labels (when the engine sets them) get their GPU time.
+   Appended to the "gpu: busy" line. GPUBreakdown = NO turns it off. */
+static IMP g_oCBRenderEnc; static _Atomic long long g_rpPasses, g_rpLoads, g_rpStores, g_rpAtt, g_rpBytes, g_rpMSAA;
+static NSMutableDictionary<NSString *, NSNumber *> *g_rpSizes, *g_cbLabels;   /* under g_gpuLock */
+static int MSBytesPerPixel(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: case MTLPixelFormatStencil8: return 1;
+        case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatDepth16Unorm: return 2;
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRG32Float: return 8;
+        case MTLPixelFormatRGBA32Float: return 16;
+        case MTLPixelFormatDepth32Float_Stencil8: return 5;
+        default: return 4;
+    }
+}
+static void MSRPAtt(MTLRenderPassAttachmentDescriptor *a, NSMutableString *key) {
+    id<MTLTexture> t = a.texture; if (!t) return;
+    g_rpAtt++; if (t.sampleCount > 1) g_rpMSAA++;
+    long long b = (long long)t.width * t.height * MSBytesPerPixel(t.pixelFormat) * MAX(1, (int)t.sampleCount);
+    BOOL ld = a.loadAction == MTLLoadActionLoad, st = a.storeAction == MTLStoreActionStore || a.storeAction == MTLStoreActionStoreAndMultisampleResolve;
+    if (ld) { g_rpLoads++; g_rpBytes += b; } if (st) { g_rpStores++; g_rpBytes += b; }
+    if (ld || st) [key appendFormat:@"%s%lux%lu:%s%s ", key.length ? "" : "", (unsigned long)t.width, (unsigned long)t.height, ld ? "L" : "", st ? "S" : ""];
+}
+static id ms_cbRenderEnc(id self, SEL c, MTLRenderPassDescriptor *d) {
+    if (g_gpuSampling && d) {
+        g_rpPasses++; NSMutableString *k = [NSMutableString string];
+        for (int i = 0; i < 8; i++) MSRPAtt(d.colorAttachments[i], k);
+        MSRPAtt(d.depthAttachment, k);
+        if (d.stencilAttachment.texture != d.depthAttachment.texture) MSRPAtt(d.stencilAttachment, k);
+        if (k.length) { os_unfair_lock_lock(&g_gpuLock); if (g_rpSizes.count < 400) g_rpSizes[k] = @(g_rpSizes[k].intValue + 1); os_unfair_lock_unlock(&g_gpuLock); }
+    }
+    return ((id (*)(id, SEL, id))g_oCBRenderEnc)(self, c, d);
+}
+static NSString *MSGPUBreakdown(long long frames) {
+    if (!g_oCBRenderEnc || frames <= 0) return @"";
+    os_unfair_lock_lock(&g_gpuLock); NSDictionary *sz = [g_rpSizes copy], *lb = [g_cbLabels copy]; os_unfair_lock_unlock(&g_gpuLock);
+    NSArray *top = [sz keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    NSMutableArray *ts = [NSMutableArray array]; for (NSString *k in top) { if (ts.count >= 6) break; [ts addObject:[NSString stringWithFormat:@"%.1fx %@", [sz[k] doubleValue] / frames, k]]; }
+    NSArray *tl = [lb keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    NSMutableArray *ls = [NSMutableArray array]; for (NSString *k in tl) { if (ls.count >= 6) break; [ls addObject:[NSString stringWithFormat:@"%@ %.1f ms", k, 1000 * [lb[k] doubleValue] / frames]]; }
+    return [NSString stringWithFormat:@" | per frame: %.1f render passes, %.1f attachments (%.1f MSAA), %.1f loads + %.1f stores = %.0f MB memory traffic | busiest: %@%@",
+            (double)g_rpPasses / frames, (double)g_rpAtt / frames, (double)g_rpMSAA / frames, (double)g_rpLoads / frames, (double)g_rpStores / frames,
+            g_rpBytes / (double)frames / 1048576.0, [ts componentsJoinedByString:@", "], ls.count ? [@" | labels: " stringByAppendingString:[ls componentsJoinedByString:@", "]] : @""];
+}
 static void ms_cbCommit(id self, SEL c) {
     id md = nil;
     if (g_mirrorOn && g_oCBPresent && (md = objc_getAssociatedObject(self, &g_mirrorKey)))
@@ -4993,7 +5807,10 @@ static void ms_cbCommit(id self, SEL c) {
     if (g_gpuSampling) {
         [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> b) {
             CFTimeInterval a = b.GPUStartTime, e = b.GPUEndTime; if (e <= a || a <= 0) return;
-            os_unfair_lock_lock(&g_gpuLock); if (g_gpuN < 4096) { g_gpuIv[g_gpuN][0] = a; g_gpuIv[g_gpuN][1] = e; g_gpuN++; } os_unfair_lock_unlock(&g_gpuLock);
+            NSString *lab = g_oCBRenderEnc ? b.label : nil;
+            os_unfair_lock_lock(&g_gpuLock); if (g_gpuN < 4096) { g_gpuIv[g_gpuN][0] = a; g_gpuIv[g_gpuN][1] = e; g_gpuN++; }
+            if (lab.length && g_cbLabels.count < 200) g_cbLabels[lab] = @(g_cbLabels[lab].doubleValue + (e - a));
+            os_unfair_lock_unlock(&g_gpuLock);
         }];
     }
     ((void (*)(id, SEL))g_oCBCommit)(self, c);
@@ -5002,7 +5819,10 @@ static void ms_cbCommit(id self, SEL c) {
 static int MSCmpIv(const void *x, const void *y) { double a = ((const double *)x)[0], b = ((const double *)y)[0]; return a < b ? -1 : a > b; }
 static NSString *MSGPUSample(void) {                    /* progress thread: blocks ~1.2 s */
     if (!g_oCBCommit || !g_gpuSamplerOn) return nil;
-    os_unfair_lock_lock(&g_gpuLock); g_gpuN = 0; os_unfair_lock_unlock(&g_gpuLock);
+    os_unfair_lock_lock(&g_gpuLock); g_gpuN = 0;
+    if (!g_rpSizes) { g_rpSizes = [NSMutableDictionary dictionary]; g_cbLabels = [NSMutableDictionary dictionary]; }
+    [g_rpSizes removeAllObjects]; [g_cbLabels removeAllObjects]; os_unfair_lock_unlock(&g_gpuLock);
+    g_rpPasses = g_rpLoads = g_rpStores = g_rpAtt = g_rpBytes = g_rpMSAA = 0;
     long long f0 = g_frames; double t0 = CACurrentMediaTime(); g_gpuSampling = YES; usleep(1000000); g_gpuSampling = NO;
     double t1 = CACurrentMediaTime(); long long frames = g_frames - f0; usleep(200000);     /* late completions */
     os_unfair_lock_lock(&g_gpuLock); int n = g_gpuN; static double iv[4096][2]; memcpy(iv, g_gpuIv, sizeof(double) * 2 * n); os_unfair_lock_unlock(&g_gpuLock);
@@ -5011,8 +5831,8 @@ static NSString *MSGPUSample(void) {                    /* progress thread: bloc
     double busy = 0, cs = iv[0][0], ce = iv[0][1];
     for (int i = 1; i < n; i++) { if (iv[i][0] > ce) { busy += ce - cs; cs = iv[i][0]; ce = iv[i][1]; } else if (iv[i][1] > ce) ce = iv[i][1]; }
     busy += ce - cs;
-    return [NSString stringWithFormat:@"gpu: busy %.0f%% of the last second (%.1f ms per frame, %lld frames, %d command buffers)",
-            100 * busy / (t1 - t0), 1000 * busy / frames, frames, n];
+    return [NSString stringWithFormat:@"gpu: busy %.0f%% of the last second (%.1f ms per frame, %lld frames, %d command buffers)%@",
+            100 * busy / (t1 - t0), 1000 * busy / frames, frames, n, MSGPUBreakdown(frames)];
 }
 /* 120 Hz. iOS runs the screen at 60 Hz for a Metal layer unless something in the app asks for more with a display
  * link's preferredFrameRateRange (the Info.plist key alone only allows it). The Mac game never asks, so menus stopped
@@ -5023,7 +5843,7 @@ static NSString *MSGPUSample(void) {                    /* progress thread: bloc
 @implementation MSRefreshTicker
 - (void)tick:(CADisplayLink *)l { }
 - (void)check:(NSTimer *)t {
-    CADisplayLink *l = t.userInfo; double d = g_paceT > 0 ? g_paceT : g_gameMinDur;
+    CADisplayLink *l = t.userInfo; double pn = MSPaceNow(), d = pn > 0 ? pn : g_gameMinDur;
     /* 60 Hz only fits caps that divide 60 (60, 30, 20): VSync 40 (25 ms) fell back to 33 ms = 30 FPS. Anything else -
        40, 120, uncapped, a custom Max FPS - gets 120 Hz, where 25 ms is exactly 3 refreshes. */
     int fps = d > 0 ? (int)lround(1 / d) : 0;
@@ -5087,17 +5907,19 @@ static void MSShownWatch(id<MTLDrawable> d) {
     }];
 }
 static void ms_cbPresentMin(id self, SEL c, id d, CFTimeInterval t) {   /* the game's VSync setting uses this one */
+    if (MSIsOverlayDrawable(d)) { ((void (*)(id, SEL, id, CFTimeInterval))g_oCBPresentMin)(self, c, d, t); return; }   /* CET overlay */
     g_gameMinDur = t; t = MSCapMargin(t); MSLowLatencyTrack(self);
     if (d) objc_setAssociatedObject(d, &g_capKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     MSShownWatch(d);
     if (g_mirrorOn) objc_setAssociatedObject(self, &g_mirrorKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    double T = g_paceT; static int said; if (!said++) MSLogf(@"frame pacing: game presents with presentDrawable:afterMinimumDuration: %.4f", (double)g_gameMinDur);
+    double T = MSPaceNow(); static int said; if (!said++) MSLogf(@"frame pacing: game presents with presentDrawable:afterMinimumDuration: %.4f", (double)g_gameMinDur);
     ((void (*)(id, SEL, id, CFTimeInterval))g_oCBPresentMin)(self, c, d, T > 0 ? MAX(t, T - 0.002) : t);
 }
 static void ms_drPresentMin(id self, SEL c, CFTimeInterval t) {
+    if (MSIsOverlayDrawable(self)) { ((void (*)(id, SEL, CFTimeInterval))g_oDrPresentMin)(self, c, t); return; }   /* CET overlay */
     if (objc_getAssociatedObject(self, &g_capKey)) { ((void (*)(id, SEL, CFTimeInterval))g_oDrPresentMin)(self, c, t); return; }
     g_gameMinDur = t; t = MSCapMargin(t); MSShownWatch(self);
-    double T = g_paceT; ((void (*)(id, SEL, CFTimeInterval))g_oDrPresentMin)(self, c, T > 0 ? MAX(t, T - 0.002) : t);
+    double T = MSPaceNow(); ((void (*)(id, SEL, CFTimeInterval))g_oDrPresentMin)(self, c, T > 0 ? MAX(t, T - 0.002) : t);
 }
 /* Uncapped (VSync Off): a plain present is treated by iOS as ordinary 60 Hz content - menus sat at exactly 60 while
    VSync 120 (an 8.3 ms cap) ran at 120. So "no cap" is passed on as "every refresh of the fastest screen rate", which
@@ -5108,19 +5930,21 @@ static CFTimeInterval MSUncappedDur(void) {
     return dur;
 }
 static void ms_cbPresent(id self, SEL c, id d) {                /* -[MTLCommandBuffer presentDrawable:] */
+    if (MSIsOverlayDrawable(d)) { ((void (*)(id, SEL, id))g_oCBPresent)(self, c, d); return; }   /* CET overlay */
     g_gameMinDur = 0; MSLowLatencyTrack(self);
     if (d) objc_setAssociatedObject(d, &g_capKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     MSShownWatch(d);
     if (g_mirrorOn) objc_setAssociatedObject(self, &g_mirrorKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    double T = g_paceT; static int said; if (!said++) MSLogf(@"frame pacing: game presents with presentDrawable:");
+    double T = MSPaceNow(); static int said; if (!said++) MSLogf(@"frame pacing: game presents with presentDrawable:");
     double U = MSUncappedDur();
     if (T > 0 || U > 0) ((void (*)(id, SEL, id, CFTimeInterval))(g_oCBPresentMin ?: class_getMethodImplementation(object_getClass(self), @selector(presentDrawable:afterMinimumDuration:))))(self, @selector(presentDrawable:afterMinimumDuration:), d, T > 0 ? T - 0.002 : MSCapMargin(U));
     else ((void (*)(id, SEL, id))g_oCBPresent)(self, c, d);
 }
 static void ms_drPresent(id self, SEL c) {                      /* -[CAMetalDrawable present] */
+    if (MSIsOverlayDrawable(self)) { ((void (*)(id, SEL))g_oDrPresent)(self, c); return; }   /* CET overlay */
     if (objc_getAssociatedObject(self, &g_capKey)) { ((void (*)(id, SEL))g_oDrPresent)(self, c); return; }
     g_gameMinDur = 0; MSShownWatch(self);
-    double T = g_paceT; static int said; if (!said++) MSLogf(@"frame pacing: game presents with [drawable present]");
+    double T = MSPaceNow(); static int said; if (!said++) MSLogf(@"frame pacing: game presents with [drawable present]");
     double U = MSUncappedDur();
     if (T > 0 || U > 0) ((void (*)(id, SEL, CFTimeInterval))(g_oDrPresentMin ?: class_getMethodImplementation(object_getClass(self), @selector(presentAfterMinimumDuration:))))(self, @selector(presentAfterMinimumDuration:), T > 0 ? T - 0.002 : MSCapMargin(U));
     else ((void (*)(id, SEL))g_oDrPresent)(self, c);
@@ -5162,6 +5986,11 @@ static void MSInstallPacing(void) {
     Method cm = cb ? class_getInstanceMethod(object_getClass(cb), @selector(commit)) : NULL;
     g_gpuSamplerOn = ![MSConfig()[@"GPUSampler"] isEqual:@NO];
     if (cm && !g_oCBCommit && (g_gpuSamplerOn || MSCfgD(@"TVMirror", 1) != 0)) g_oCBCommit = method_setImplementation(cm, (IMP)ms_cbCommit);
+    Method re = cb ? class_getInstanceMethod(object_getClass(cb), @selector(renderCommandEncoderWithDescriptor:)) : NULL;
+    if (re && g_gpuSamplerOn && !g_oCBRenderEnc && MSCfgD(@"GPUBreakdown", 1) != 0) g_oCBRenderEnc = method_setImplementation(re, (IMP)ms_cbRenderEnc);
+    /* opt-in (PassMerge = YES): on Cyberpunk's frames it never applies - passes are split by compute work and
+       ping-pong between images (measured: 0 of ~130k passes per 30 s joinable); it stays for other games */
+    MSPassMergeInstall(dev, MSCfgD(@"PassMerge", 0) != 0);
     Method pm = cb ? class_getInstanceMethod(object_getClass(cb), @selector(presentDrawable:afterMinimumDuration:)) : NULL;
     if (p && pm && !g_oCBPresent) { g_oCBPresent = method_setImplementation(p, (IMP)ms_cbPresent); g_oCBPresentMin = method_setImplementation(pm, (IMP)ms_cbPresentMin); }
     Class D = NSClassFromString(@"CAMetalDrawable"); Method dp = D ? class_getInstanceMethod(D, @selector(present)) : NULL;
@@ -5293,18 +6122,24 @@ static void MSStartReadProgress(void) {
         double t0 = CACurrentMediaTime(), lastCPU = MSCPUSeconds(), lastT = t0, mbps = 0, cpuPct = 0;
         long long b5 = 0, frLast = 0; int quiet = 0; BOOL saved = NO, done = NO; double framesSince = 0, frT = t0, fps = 0;
         double expect = [NSUserDefaults.standardUserDefaults doubleForKey:@"MacShimLoadBytes"]; if (expect < 0.2e9) expect = 4e9;
-        for (int tick = 0;; tick++) {
+        /* a pool per tick: this block never returns, so what it autoreleased (log strings, the overlay's text and
+           colours) was never released */
+        for (int tick = 0;; tick++) @autoreleasepool {
             usleep(500000);
             long long b = g_readBytes, c = g_readCalls, fr = g_frames; double now = CACurrentMediaTime(), idle = g_lastReadAt ? now - g_lastReadAt : now - t0;
             if (tick % 2 == 1) { double cpu = MSCPUSeconds(); cpuPct = (cpu - lastCPU) / (now - lastT) * 100; lastCPU = cpu; lastT = now; }
             double mem = MSFootprintMB();
             /* close to iOS's per-app limit: hand malloc's cached free pages back before iOS ends the game */
             size_t avail = os_proc_available_memory();
-            static double lastRelief; static int reliefN;
-            if (avail && avail < ((size_t)640 << 20) && now - lastRelief > 3) {
-                lastRelief = now; size_t got = malloc_zone_pressure_relief(NULL, 0);
-                if (reliefN++ < 20) MSLogf(@"memory: only %.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages",
-                                           avail / 1048576.0, mem, got / 1048576.0);
+            /* malloc_zone_pressure_relief locks malloc's zones while it walks them (the game allocates from many
+               threads); in long sessions it ran every 3 s for minutes and freed 0 MB every time. Wait longer after
+               each try that gets (almost) nothing: 3 s, 6, 12 ... up to 60 s; a try that frees 16 MB+ resets it. */
+            static double lastRelief, reliefGap = 3; static int reliefN;
+            if (avail && avail < ((size_t)640 << 20) && now - lastRelief > reliefGap) {
+                lastRelief = now; double r0 = CACurrentMediaTime(); size_t got = malloc_zone_pressure_relief(NULL, 0); double took = CACurrentMediaTime() - r0;
+                reliefGap = got >= ((size_t)16 << 20) ? 3 : fmin(reliefGap * 2, 60);
+                if (reliefN++ < 20) MSLogf(@"memory: only %.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages in %.1f ms, next try in %.0f s",
+                                           avail / 1048576.0, mem, got / 1048576.0, took * 1000, reliefGap);
             }
             if (tick % 2 == 1) { fps = (fr - frLast) / (now - frT); frLast = fr; frT = now; }
             if (tick % 10 == 9) {
@@ -5314,7 +6149,7 @@ static void MSStartReadProgress(void) {
                            now - t0, b / 1073741824.0, c, mbps, idle, cpuPct, mem, avail / 1048576.0, fr, fps, MSMouseGate(), g_mqAsked > g_mqBeat ? now - g_mqAsked : 0.0, MSThermal(), MSYieldRate(0), MSYieldRate(1),
                            NSProcessInfo.processInfo.lowPowerModeEnabled ? @", LOW POWER MODE" : @"");
                 static int diag = -1; if (diag < 0) diag = [MSConfig()[@"Diagnostics"] boolValue];
-                if (tick % 60 == 29 && fr > 300) { NSString *g = MSGPUSample(); if (g) MSLogf(@"%@", g); }
+                if (tick % 60 == 29 && fr > 300) { NSString *g = MSGPUSample(); if (g) MSLogf(@"%@", g); NSString *pm = MSPassMergeStats(); if (pm) MSLogf(@"%@", pm); }
                 if (tick % 60 == 59 && fr > 60) MSLogf(@"threads (CPU over the last 30 s): %@", MSThreadCPUReport());
                 if (tick % 60 == 59 && fr > 60) { NSString *rs = MSRenderWidthReport(); if (rs) MSLogf(@"%@", rs); }
                 if (tick % 60 == 59 && fr > 60) { NSString *sp = MSSpinReport(30); if (sp) MSLogf(@"%@", sp); }
@@ -5400,14 +6235,14 @@ ssize_t ms_read(int fd, void *buf, size_t n) {
         if (r > 0 && fd > 2) { g_readBytes += r; g_readCalls++; g_lastReadAt = CACurrentMediaTime(); }
         return r;
     }
-    static size_t chunk; static double rate;               /* bytes per piece, bytes per second (0 = no cap) */
+    static size_t chunk;                                  /* bytes per piece; the speed cap is g_readRate */
     static dispatch_once_t o;
     dispatch_once(&o, ^{
         NSDictionary *c = MSConfig();
         long k = [c[@"MaxParallelReads"] longValue]; if (k <= 0) k = 1;
         long kb = [c[@"ReadChunkKB"] longValue]; if (kb <= 0) kb = 1024;
         id mb = c[@"MaxReadMBps"]; double m = mb ? [mb doubleValue] : 120;
-        chunk = (size_t)kb << 10; rate = m > 0 ? m * 1048576.0 : 0;
+        chunk = (size_t)kb << 10; g_readRate = m > 0 ? m * 1048576.0 : 0;
         g_readSlots = dispatch_semaphore_create(k);
         MSStartReadProgress();
         MSLogf(@"game file reads: at most %ld in flight, %ld KB pieces, %@", k, kb, m > 0 ? [NSString stringWithFormat:@"max %.0f MB/s", m] : @"no speed cap");
@@ -5418,6 +6253,7 @@ ssize_t ms_read(int fd, void *buf, size_t n) {
         dispatch_semaphore_wait(g_readSlots, DISPATCH_TIME_FOREVER);
         double t0 = CACurrentMediaTime();
         r = MSReadRobust(fd, (char *)buf + done, want);
+        double rate = g_readRate;
         if (rate > 0 && r > 0) { double wait = (double)r / rate - (CACurrentMediaTime() - t0); if (wait > 0) usleep((useconds_t)(wait * 1e6)); }
         dispatch_semaphore_signal(g_readSlots);
         if (r <= 0) break;
@@ -5483,7 +6319,12 @@ static void MSException(NSException *e) { MSLogf(@"*** UNCAUGHT EXCEPTION %@: %@
 static void MSOpenLog(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject, *p = [docs stringByAppendingPathComponent:@"macshim.log"];
     NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:p error:nil];
-    int flags = O_WRONLY | O_CREAT | O_APPEND; if ([at fileSize] > 512 * 1024) flags |= O_TRUNC;
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+    if ([at fileSize] > 512 * 1024) {           /* too big: keep it as macshim-previous.log (the run that crashed), start a new one */
+        NSString *prev = [docs stringByAppendingPathComponent:@"macshim-previous.log"];
+        [NSFileManager.defaultManager removeItemAtPath:prev error:nil];
+        if (![NSFileManager.defaultManager moveItemAtPath:p toPath:prev error:nil]) flags |= O_TRUNC;
+    }
     g_logfd = open(p.fileSystemRepresentation, flags, 0644);
     {   /* the game's own stdout/stderr (engine log lines, asserts) -> Documents/game_output.log */
         NSString *gp = [docs stringByAppendingPathComponent:@"game_output.log"];
@@ -5551,11 +6392,27 @@ static void MSFixDesc(id d, const char *what) {
         [(MTLTextureDescriptor *)d setStorageMode:MTLStorageModeShared];
     }
 }
-static id ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) { return ((id (*)(id, SEL, NSUInteger, NSUInteger))g_oBufLen)(self, c, len, MSFixOpts(o, "buffer")); }
-static id ms_bufBytes(id self, SEL c, const void *p, NSUInteger len, NSUInteger o) { return ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))g_oBufBytes)(self, c, p, len, MSFixOpts(o, "buffer(bytes)")); }
-static id ms_tex(id self, SEL c, MTLTextureDescriptor *d) { MSFixDesc(d, "texture"); return ((id (*)(id, SEL, id))g_oTex)(self, c, d); }
-static id ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) { return ((id (*)(id, SEL, NSUInteger, NSUInteger))g_oHeapBuf)(self, c, len, MSFixOpts(o, "heap buffer")); }
-static id ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) { MSFixDesc(d, "heap texture"); return ((id (*)(id, SEL, id))g_oHeapTex)(self, c, d); }
+/* The seven Metal "new..." hooks below hand the game a +1 object, exactly like the methods they wrap. Without
+   NS_RETURNS_RETAINED, ARC retains the result and autoreleases it on the way out: on an engine thread that never drains
+   an autorelease pool that extra reference is never dropped and every buffer/texture made there leaks (GPU memory
+   creeping up until iOS kills the game). */
+typedef id (*MSNewBufLenFn)(id, SEL, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
+typedef id (*MSNewBufBytesFn)(id, SEL, const void *, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
+typedef id (*MSNewTexFn)(id, SEL, id) NS_RETURNS_RETAINED;
+typedef id (*MSNewNoCopyFn)(id, SEL, void *, NSUInteger, NSUInteger, id) NS_RETURNS_RETAINED;
+typedef id (*MSNewBufTexFn)(id, SEL, id, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
+static id ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
+static id ms_bufBytes(id self, SEL c, const void *p, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
+static id ms_tex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
+static id ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
+static id ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
+static id ms_noCopy(id self, SEL c, void *p, NSUInteger len, NSUInteger o, id dealloc) NS_RETURNS_RETAINED;
+static id ms_bufTex(id self, SEL c, MTLTextureDescriptor *d, NSUInteger off, NSUInteger bpr) NS_RETURNS_RETAINED;
+static id ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) { return ((MSNewBufLenFn)g_oBufLen)(self, c, len, MSFixOpts(o, "buffer")); }
+static id ms_bufBytes(id self, SEL c, const void *p, NSUInteger len, NSUInteger o) { return ((MSNewBufBytesFn)g_oBufBytes)(self, c, p, len, MSFixOpts(o, "buffer(bytes)")); }
+static id ms_tex(id self, SEL c, MTLTextureDescriptor *d) { MSFixDesc(d, "texture"); return ((MSNewTexFn)g_oTex)(self, c, d); }
+static id ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) { return ((MSNewBufLenFn)g_oHeapBuf)(self, c, len, MSFixOpts(o, "heap buffer")); }
+static id ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) { MSFixDesc(d, "heap texture"); return ((MSNewTexFn)g_oHeapTex)(self, c, d); }
 /* GPU memory audit: buffers wrapped around the game's own memory, and textures laid over buffers (a size mistake there
  * lets the GPU write past the buffer into neighbouring engine memory) */
 static IMP g_oNoCopy, g_oBufTex;
@@ -5563,7 +6420,7 @@ static id ms_noCopy(id self, SEL c, void *p, NSUInteger len, NSUInteger o, id de
     long long n = g_noCopyN++; g_noCopyBytes += (long long)len;
     if (n < 12 || (len & 0x3fff) || ((uintptr_t)p & 0x3fff)) MSLogf(@"Metal: noCopy buffer #%lld %p +%#lx opts %#lx%s", n, p, (unsigned long)len, (unsigned long)o,
         ((len & 0x3fff) || ((uintptr_t)p & 0x3fff)) ? " NOT PAGE ALIGNED" : "");
-    return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))g_oNoCopy)(self, c, p, len, o, dealloc);
+    return ((MSNewNoCopyFn)g_oNoCopy)(self, c, p, len, o, dealloc);
 }
 static id ms_bufTex(id self, SEL c, MTLTextureDescriptor *d, NSUInteger off, NSUInteger bpr) {
     long long n = g_bufTexN++;
@@ -5574,11 +6431,97 @@ static id ms_bufTex(id self, SEL c, MTLTextureDescriptor *d, NSUInteger off, NSU
     if (n < 8 || (bad && g_bufTexBad < 20)) MSLogf(@"Metal: texture over buffer #%lld %lux%lux%lu fmt %lu off %lu bpr %lu need %lu buf %lu align %lu%s", n,
         (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth, (unsigned long)d.pixelFormat, (unsigned long)off, (unsigned long)bpr,
         (unsigned long)need, (unsigned long)b.length, (unsigned long)align, bad ? " <-- OVERFLOWS / MISALIGNED" : "");
-    return ((id (*)(id, SEL, id, NSUInteger, NSUInteger))g_oBufTex)(self, c, d, off, bpr);
+    return ((MSNewBufTexFn)g_oBufTex)(self, c, d, off, bpr);
+}
+/* GPU memory budget: the game sizes its Metal heaps from -[MTLDevice recommendedMaxWorkingSetSize] (~5.7 GB of fixed
+   heaps seen by a tester, PR #16) - on a 6 GB per-app limit (16 Pro Max, iPhone Air in LiveContainer, issue #19) that
+   left ~60 MB at the main menu and character creation got the game killed. The real value is logged; plist GPUBudgetGB
+   reports a smaller one (try 3.5-4 on 6 GB limits; lower textures / more streaming, less memory). */
+/* 2.5 (fn at 0x1047e77c0): working set > 0x2800fffff (~10 GB) and a GPU name without "M1"/"M2" sets a high-end flag
+   (0x1096662b2). An 8 GB iPhone never reports that much; 12 GB iPhones (17 Pro Max, Air) can - the only phones that
+   got killed by iOS. Metal's own value goes to the game (no cap: a cap can make the game crash itself when its
+   GPU heaps fill, instead of iOS ending it); logged. Opt-in: GPUBudgetFit = YES (per-app limit), GPUBudgetGB. */
+/* did the game really get Apple's frame interpolator? (supportsDevice: says NO on A18 Pro) - logged, plus how many
+   frames it makes (encodeToCommandBuffer: calls, in the 30 s progress line's "gpu" report via MSFIReport) */
+static IMP g_oFINew, g_oFINew4, g_oFIEnc; static _Atomic long long g_fiEncodes;
+static void ms_fiEncode(id self, SEL c, id cb) { g_fiEncodes++; MSPassMergeFlush(cb); ((void (*)(id, SEL, id))g_oFIEnc)(self, c, cb); }
+static void MSFIReport(void) {
+    static double rep; double now = CACurrentMediaTime(); if (now - rep < 30) return;
+    long long n = g_fiEncodes; g_fiEncodes = 0;
+    if (rep > 0 && g_oFIEnc) MSLogf(@"MetalFX frame generation (Apple): %lld made-up frames in 30 s (%.0f per second)", n, n / (now - rep));
+    rep = now;
+}
+static void MSFILogMade(id fi, id desc, const char *kind) {
+    MSLogf(@"MetalFX frame generation (Apple): the game asked for a %s frame interpolator (%lux%lu -> %lux%lu) - %@", kind,
+           (unsigned long)[[desc valueForKey:@"inputWidth"] unsignedLongValue], (unsigned long)[[desc valueForKey:@"inputHeight"] unsignedLongValue],
+           (unsigned long)[[desc valueForKey:@"outputWidth"] unsignedLongValue], (unsigned long)[[desc valueForKey:@"outputHeight"] unsignedLongValue],
+           fi ? [NSString stringWithFormat:@"got one (%@)", NSStringFromClass([fi class])] : @"iOS refused (nil): Apple frame generation can't run on this phone");
+    if (fi && !g_oFIEnc) { Method m = class_getInstanceMethod([fi class], NSSelectorFromString(@"encodeToCommandBuffer:"));
+                           if (m) g_oFIEnc = method_setImplementation(m, (IMP)ms_fiEncode); }
+}
+typedef id (*MSFINewFn)(id, SEL, id) NS_RETURNS_RETAINED;
+typedef id (*MSFINew4Fn)(id, SEL, id, id) NS_RETURNS_RETAINED;
+static id ms_fiNew(id self, SEL c, id dev) NS_RETURNS_RETAINED;
+static id ms_fiNew(id self, SEL c, id dev) { id r = ((MSFINewFn)g_oFINew)(self, c, dev); MSFILogMade(r, self, "Metal 3"); return r; }
+static id ms_fiNew4(id self, SEL c, id dev, id comp) NS_RETURNS_RETAINED;
+static id ms_fiNew4(id self, SEL c, id dev, id comp) { id r = ((MSFINew4Fn)g_oFINew4)(self, c, dev, comp); MSFILogMade(r, self, "Metal 4"); return r; }
+static void MSHookFrameInterpolator(Class fi) {
+    if (!fi) return; Method m;
+    if ((m = class_getInstanceMethod(fi, NSSelectorFromString(@"newFrameInterpolatorWithDevice:")))) g_oFINew = method_setImplementation(m, (IMP)ms_fiNew);
+    if ((m = class_getInstanceMethod(fi, NSSelectorFromString(@"newFrameInterpolatorWithDevice:compiler:")))) g_oFINew4 = method_setImplementation(m, (IMP)ms_fiNew4);
+}
+static IMP g_oWorkingSet;
+static uint64_t ms_workingSet(id self, SEL c) {
+    uint64_t real = ((uint64_t (*)(id, SEL))g_oWorkingSet)(self, c);
+    double gb = MSCfgD(@"GPUBudgetGB", 0); NSString *why = @"Metal's value";
+    uint64_t r = real;
+    if (gb > 0.5) { r = (uint64_t)fmin(real, gb * 1073741824.0); why = @"GPUBudgetGB"; }
+    else if (MSHeadroomOn()) { r = (uint64_t)fmin(real, 5.0 * 1073741824.0); why = @"Memory headroom"; }
+    else if ([MSConfig()[@"GPUBudgetFit"] boolValue]) {            /* opt-in only: a smaller budget can make the game's
+                                                                    own GPU heaps run full and crash it before iOS would */
+        if (!g_memLimitGB) MSFitMemSizeGB();
+        double lim = g_memLimitGB;
+        if (lim > 0 && real > lim * 1073741824.0) { r = (uint64_t)(lim * 1073741824.0); why = @"capped at iOS's per-app limit (GPUBudgetFit)"; }
+    }
+    static int said; if (!said++) MSLogf(@"gpu budget: Metal recommends %.2f GB for the GPU, the game is told %.2f GB (%@)", real / 1073741824.0, r / 1073741824.0, why);
+    return r;
+}
+/* Shader hitches: the game keeps compiled pipelines in Metal binary archives (load + serializeToURL). Only logged, to
+   learn whether its archives load and save on iOS - nothing is changed. ArchiveLog = NO leaves both methods alone. */
+static IMP g_oNewArchive, g_oSerialize;
+static int g_archiveSaid;
+static BOOL ms_archiveSerialize(id self, SEL c, NSURL *url, NSError **err) {
+    NSError *e = nil; BOOL ok = ((BOOL (*)(id, SEL, NSURL *, NSError **))g_oSerialize)(self, c, url, &e);
+    if (err) *err = e;
+    if (g_archiveSaid++ < 40) MSLogf(@"shader archive: game saved %@ -> %@", url.path.lastPathComponent ?: @"(no url)", ok ? @"ok" : (e.localizedDescription ?: @"failed"));
+    return ok;
+}
+typedef id (*MSNewArchiveFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+static id ms_newArchive(id self, SEL c, MTLBinaryArchiveDescriptor *d, NSError **err) NS_RETURNS_RETAINED;
+static id ms_newArchive(id self, SEL c, MTLBinaryArchiveDescriptor *d, NSError **err) {
+    NSError *e = nil; id r = ((MSNewArchiveFn)g_oNewArchive)(self, c, d, &e);
+    if (err) *err = e;
+    static dispatch_once_t once;
+    if (r) dispatch_once(&once, ^{ Method m = class_getInstanceMethod(object_getClass(r), @selector(serializeToURL:error:));
+                                   IMP old = m ? method_getImplementation(m) : NULL;
+                                   if (old && old != (IMP)ms_archiveSerialize) { g_oSerialize = old; method_setImplementation(m, (IMP)ms_archiveSerialize); } });
+    if (g_archiveSaid++ < 40) MSLogf(@"shader archive: game opened %@ -> %@", d.url ? d.url.path.lastPathComponent : @"(new, empty)",
+                                     r ? @"ok" : (e.localizedDescription ?: @"failed"));
+    return r;
 }
 static void MSAddMacAPIs(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); if (!dev) { MSLogf(@"no Metal device!"); return; }
     Class D = object_getClass(dev);
+    { Method m = class_getInstanceMethod(D, @selector(recommendedMaxWorkingSetSize));
+      if (m) g_oWorkingSet = method_setImplementation(m, (IMP)ms_workingSet); }
+    if (MSCfgD(@"ArchiveLog", 1) != 0) { Method m = class_getInstanceMethod(D, @selector(newBinaryArchiveWithDescriptor:error:));
+      if (m) g_oNewArchive = method_setImplementation(m, (IMP)ms_newArchive); }
+    { Class fi = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor"); SEL sd = NSSelectorFromString(@"supportsDevice:"), s4 = NSSelectorFromString(@"supportsMetal4FX:");
+      BOOL ok = fi && [fi respondsToSelector:sd] && ((BOOL (*)(id, SEL, id))objc_msgSend)(fi, sd, dev);
+      BOOL ok4 = fi && [fi respondsToSelector:s4] && ((BOOL (*)(id, SEL, id))objc_msgSend)(fi, s4, dev);
+      MSLogf(@"MetalFX frame generation (Apple): %@ (Metal 4 version %@)%@", ok ? @"supported on this GPU" : @"NOT supported on this GPU", ok4 ? @"supported" : @"not supported",
+             MSMacOS26On() ? @", unlocked for the game (macOS 26 answer)" : @", hidden from the game (Apple frame generation switch off)");
+      MSHookFrameInterpolator(fi); }
     { Method m;
       if ((m = class_getInstanceMethod(D, @selector(newBufferWithBytesNoCopy:length:options:deallocator:)))) g_oNoCopy = method_setImplementation(m, (IMP)ms_noCopy);
       id<MTLBuffer> tb = [dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
@@ -5728,6 +6671,92 @@ static void MSInstallFreeHook(void) {
            g_qMode ? [NSString stringWithFormat:@"quarantine %.0f MB / %zu blocks, blocks up to %zu KB%@", g_qMaxBytes / 1048576.0, g_qCap, g_qMaxBlock >> 10, g_qMode == 2 ? @", pattern check ON" : @""] : @"pass-through");
 }
 
+/* ---------------------------------------------------------------- baked hooks (RED4ext groundwork)
+ * tools/ios_retarget.py (patch_baked_hooks) turns the first three instructions of each kMSBakedHooks entry into
+ * adrp/ldr/br through slot i at __DATA end - MS_BH_SLOTS_FROM_END + 8*i (sites: tools/baked_sites.py). Every patched slot MUST be filled before the game runs (an
+ * empty one jumps to 0): with the hook, or with ms_bh_orig_i, which replays the three original instructions and
+ * continues at entry+12. BakedHooks = NO in macshim.plist keeps them all pass-through. Same order as BAKED_HOOKS. */
+#include "BakedSites.inc"
+static _Atomic int g_bhCalls[MS_BH_COUNT];
+
+static BOOL MSInGameText(const void *p) { Dl_info di; return p && dladdr(p, &di) && di.dli_fbase == (void *)MSGameHeader(); }
+
+/* On the Mac build this entry is not RED4ext's LoadScripts(engine, CString path, ...): it takes (x0, kind) and picks
+ * the blob name itself (kind 0 master; else by ror(kind,1): 1 profiling, 8 final_noopts, otherwise final). Logged as seen, all argument
+ * registers passed through untouched (x8 is scratch at its entry, so there is no struct return to keep). */
+static uint64_t ms_bh_LoadScripts(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+    int n = ++g_bhCalls[MS_BH_LOADSCRIPTS]; uint32_t k = (uint32_t)a1, r1 = (k >> 1) | (k << 31);
+    const char *blob = !k ? "master" : r1 == 8 ? "final_noopts" : r1 == 1 ? "profiling" : "final";
+    MSLogf(@"baked hook scripts #%d: kind %#x -> %s.redscripts", n, k, blob);
+    uint64_t r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))ms_bh_orig_0)(a0, a1, a2, a3, a4, a5, a6, a7);
+    MSLogf(@"baked hook scripts #%d -> %#llx", n, (unsigned long long)r);
+    return r;
+}
+static bool ms_bh_AddState(void *app, void *state) {
+    int n = ++g_bhCalls[MS_BH_ADDSTATE];
+    const char *name = NULL; const void *const *vt = state ? *(const void *const *const *)state : NULL;
+    /* IGameState: virtual ~IGameState (two Itanium slots), GetName, GetType, ... -> GetName is vtable[2] */
+    if (vt && MSInGameText(vt[2])) name = ((const char *(*)(void *))vt[2])(state);
+    MSLogf(@"baked hook AddState #%d: state %s (vtable %#lx)", n, name ? name : "?", vt ? (unsigned long)((uintptr_t)vt - MSGameSlide()) : 0UL);
+    return ((bool (*)(void *, void *))ms_bh_orig_1)(app, state);
+}
+static const void *const kMSBakedHook[MS_BH_COUNT] = { [MS_BH_LOADSCRIPTS] = (const void *)ms_bh_LoadScripts, [MS_BH_ADDSTATE] = (const void *)ms_bh_AddState };
+static uintptr_t g_bhSlot[MS_BH_COUNT];                        /* slot address, 0 when the site is not baked */
+static void *g_bhPrev[MS_BH_COUNT][8], *g_bhDet[MS_BH_COUNT][8]; static int g_bhDepth[MS_BH_COUNT];
+static os_unfair_lock g_bhLock = OS_UNFAIR_LOCK_INIT;
+
+/* C API for RED4ext's iOS hook backend (Platform/BakedHook.cpp): hooking a baked site is a pointer write. The new
+ * detour goes in front; *original gets what was there (an earlier detour, or the pass-through trampoline). */
+__attribute__((visibility("default"))) int MSBakedHookAttach(void *target, void *detour, void **original) {
+    for (int i = 0; i < MS_BH_COUNT; i++) {
+        if (!g_bhSlot[i] || kMSBakedHooks[i].entry + MSGameSlide() != (uintptr_t)target) continue;
+        os_unfair_lock_lock(&g_bhLock);
+        int d = g_bhDepth[i]; void *prev = *(void *volatile *)g_bhSlot[i];
+        if (d < 8) { g_bhPrev[i][d] = prev; g_bhDet[i][d] = detour; g_bhDepth[i] = d + 1; *original = prev; *(void *volatile *)g_bhSlot[i] = detour; }
+        os_unfair_lock_unlock(&g_bhLock);
+        MSLogf(@"baked hook %s: detour %@ attached%@", kMSBakedHooks[i].name, MSCallerStr(detour), d < 8 ? @"" : @" FAILED (8 already)");
+        return d < 8 ? 0 : -1;
+    }
+    MSLogf(@"baked hook: %#lx is not a baked site (asked from %@)", (unsigned long)((uintptr_t)target - MSGameSlide()), MSCallerStr(__builtin_return_address(0)));
+    return -1;
+}
+__attribute__((visibility("default"))) int MSBakedHookDetach(void *target, void *detour) {
+    for (int i = 0; i < MS_BH_COUNT; i++) {
+        if (!g_bhSlot[i] || kMSBakedHooks[i].entry + MSGameSlide() != (uintptr_t)target) continue;
+        int rc = -1; os_unfair_lock_lock(&g_bhLock);
+        int d = g_bhDepth[i];
+        if (d && g_bhDet[i][d - 1] == detour) { *(void *volatile *)g_bhSlot[i] = g_bhPrev[i][d - 1]; g_bhDepth[i] = d - 1; rc = 0; }
+        os_unfair_lock_unlock(&g_bhLock);
+        if (rc) MSLogf(@"baked hook %s: detach of %@ refused (depth %d, newest %@)", kMSBakedHooks[i].name, MSCallerStr(detour), d,
+                       d ? MSCallerStr(g_bhDet[i][d - 1]) : @"none");
+        return rc;                                               /* only the newest detour can come off */
+    }
+    MSLogf(@"baked hook: detach at %#lx, not a baked site (asked from %@)", (unsigned long)((uintptr_t)target - MSGameSlide()), MSCallerStr(__builtin_return_address(0)));
+    return -1;
+}
+/* RED4ext asks where the game is (its root = 4 folders up from this). */
+__attribute__((visibility("default"))) int MSGameExecutablePath(char *buf, uint32_t *size) { return ms_NSGetExecutablePath(buf, size); }
+
+static void MSInstallBakedHooks(void) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)MSGameHeader(); intptr_t slide = MSGameSlide();
+    if (!mh) return;
+    uintptr_t base = 0; const struct load_command *lc = (const void *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize))
+        if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__DATA"))
+            base = ((const struct segment_command_64 *)lc)->vmaddr + ((const struct segment_command_64 *)lc)->vmsize - MS_BH_SLOTS_FROM_END + slide;
+    if (!base) return;
+    for (int k = 0; k < MS_BH_AUX_COUNT; k++) g_bhAux[k] = kMSBakedAuxUnslid[k] + slide;
+    BOOL on = MSConfig()[@"BakedHooks"] ? [MSConfig()[@"BakedHooks"] boolValue] : YES;
+    NSMutableArray *st = [NSMutableArray array];
+    for (int i = 0; i < MS_BH_COUNT; i++) {
+        uintptr_t entry = kMSBakedHooks[i].entry + slide; const uint32_t *w = (const uint32_t *)entry;
+        if (!MSInGameText(w) || (w[0] & 0x9f00001f) != 0x90000010 || w[2] != 0xd61f0200) { [st addObject:[NSString stringWithFormat:@"%s not baked", kMSBakedHooks[i].name]]; continue; }
+        g_bhCont[i] = entry + 12; g_bhSlot[i] = base + 8 * i;
+        *(volatile uintptr_t *)(base + 8 * i) = (uintptr_t)(on && kMSBakedHook[i] ? kMSBakedHook[i] : kMSBakedOrig[i]);
+        [st addObject:[NSString stringWithFormat:@"%s %@", kMSBakedHooks[i].name, on && kMSBakedHook[i] ? @"hooked" : @"pass-through"]]; }
+    MSLogf(@"baked hooks: %@", [st componentsJoinedByString:@", "]);
+}
+
 /* ---------------------------------------------------------------- output (drawable) resolution
  * GameWindowDelegate setLayerResolution:heigh:hdrMode: is how the engine sizes the CAMetalLayer it presents to; the
  * Resolution option only sets what it renders before upscaling. Logged with the caller to see where the engine's
@@ -5766,12 +6795,121 @@ static _Atomic int g_gameAudio;
 int MSGameAudioActive(void) { return g_gameAudio; }
 
 static IMP g_origEngineStart;
+/* what the game's audio output looks like (once, 10 s after its engine starts): channel counts and the 3D rendering
+   settings of its nodes - to learn where the audio threads' CPU time goes. Read only. */
+static void MSAudioGraphLog(id eng) {
+    @try {
+        NSMutableString *m = [NSMutableString string];
+        id out = [eng valueForKey:@"outputNode"], mix = [eng valueForKey:@"mainMixerNode"];
+        id fo = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(out, NSSelectorFromString(@"outputFormatForBus:"), 0);
+        id fm = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(mix, NSSelectorFromString(@"outputFormatForBus:"), 0);
+        [m appendFormat:@"output %u ch %.0f Hz, main mixer %u ch", [[fo valueForKey:@"channelCount"] unsignedIntValue], [[fo valueForKey:@"sampleRate"] doubleValue], [[fm valueForKey:@"channelCount"] unsignedIntValue]];
+        NSCountedSet *kinds = [NSCountedSet set]; NSMutableSet *algos = [NSMutableSet set];
+        for (id nd in [eng valueForKey:@"attachedNodes"]) {
+            [kinds addObject:NSStringFromClass([nd class])];
+            id f = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(nd, NSSelectorFromString(@"outputFormatForBus:"), 0);
+            NSString *a = [nd respondsToSelector:NSSelectorFromString(@"renderingAlgorithm")] ? [NSString stringWithFormat:@"%@ algo %@ src %@ %u ch", NSStringFromClass([nd class]),
+                [nd valueForKey:@"renderingAlgorithm"], [nd respondsToSelector:NSSelectorFromString(@"sourceMode")] ? [nd valueForKey:@"sourceMode"] : @"-", [[f valueForKey:@"channelCount"] unsignedIntValue]] : nil;
+            if (a) [algos addObject:a];
+            if ([NSStringFromClass([nd class]) containsString:@"Environment"] && [nd respondsToSelector:NSSelectorFromString(@"outputType")])
+                [algos addObject:[NSString stringWithFormat:@"environment outputType %@ in %u ch", [nd valueForKey:@"outputType"], [[f valueForKey:@"channelCount"] unsignedIntValue]]];
+        }
+        for (NSString *k in kinds) [m appendFormat:@", %lu x %@", (unsigned long)[kinds countForObject:k], k];
+        MSLogf(@"audio graph: %@ | %@", m, [algos.allObjects componentsJoinedByString:@"; "]);
+    } @catch (NSException *e) { MSLogf(@"audio graph: not readable (%@)", e.reason); }
+}
 static BOOL ms_engineStart(id self, SEL _cmd, NSError **err) {
     g_gameAudio = 1; MSGameAudioSession();
     @synchronized (g_audioEngines) { [g_audioEngines addObject:self]; }
-    return ((BOOL (*)(id, SEL, NSError **))g_origEngineStart)(self, _cmd, err);
+    BOOL ok = ((BOOL (*)(id, SEL, NSError **))g_origEngineStart)(self, _cmd, err);
+    static int said; if (ok && said++ < 2) { __weak id w = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ id e = w; if (e) MSAudioGraphLog(e); }); }
+    return ok;
+}
+/* ---------------------------------------------------------------- audio: autorelease pools for per-tick AVAudio setters
+ * Wwise's audio thread (AK::AudioMgr) updates every 3D voice each tick - -[AVAudioPlayerNode setPosition:] and friends.
+ * AVFAudio autoreleases inside those calls and that thread never drains a pool, so its pool pages piled up for the
+ * whole session (malloc sampler: 4 KB pool pages from libobjc <- AudioToolboxCore <- AVFAudio <- Cyberpunk2077). Each
+ * call now runs in its own @autoreleasepool. Only methods whose type encoding matches exactly are wrapped;
+ * AudioPools = NO turns it off. */
+typedef struct { float a, b, c; } MSF3;
+typedef struct { Class cls; SEL sel; IMP orig; } MSAudioOrig;
+static MSAudioOrig g_audioOrig[64]; static int g_audioOrigN;
+static IMP MSAudioOrigFor(id self, SEL sel) {
+    for (Class c = object_getClass(self); c; c = class_getSuperclass(c))
+        for (int i = 0; i < g_audioOrigN; i++) if (g_audioOrig[i].cls == c && g_audioOrig[i].sel == sel) return g_audioOrig[i].orig;
+    return NULL;
+}
+static void ms_audioSetF3(id self, SEL sel, MSF3 v) { IMP o = MSAudioOrigFor(self, sel); if (o) @autoreleasepool { ((void (*)(id, SEL, MSF3))o)(self, sel, v); } }
+static void ms_audioSetF(id self, SEL sel, float v) { IMP o = MSAudioOrigFor(self, sel); if (o) @autoreleasepool { ((void (*)(id, SEL, float))o)(self, sel, v); } }
+static void MSInstallAudioPools(void) {
+    if ([MSConfig()[@"AudioPools"] isEqual:@NO]) return;
+    NSArray *classes = @[ @"AVAudioPlayerNode", @"AVAudioMixerNode", @"AVAudioEnvironmentNode", @"AVAudioUnitSampler",
+                          @"AVAudioSourceNode", @"AVAudioMixingDestination", @"AVAudioInputNode" ];
+    NSArray *f3 = @[ @"setPosition:", @"setListenerPosition:", @"setListenerAngularOrientation:" ];
+    NSArray *f1 = @[ @"setObstruction:", @"setOcclusion:", @"setReverbBlend:", @"setVolume:", @"setPan:", @"setRate:" ];
+    int n = 0;
+    for (NSString *cn in classes) {
+        Class c = NSClassFromString(cn); if (!c) continue;
+        for (NSString *sn in [f3 arrayByAddingObjectsFromArray:f1]) {
+            SEL sel = NSSelectorFromString(sn); Method m = class_getInstanceMethod(c, sel); if (!m) continue;
+            Class def = c; while (class_getSuperclass(def) && class_getInstanceMethod(class_getSuperclass(def), sel) == m) def = class_getSuperclass(def);
+            BOOL done = NO; for (int i = 0; i < g_audioOrigN; i++) if (g_audioOrig[i].cls == def && g_audioOrig[i].sel == sel) done = YES;
+            if (done || g_audioOrigN >= 64) continue;
+            BOOL isF3 = [f3 containsObject:sn];
+            char *rt = method_copyReturnType(m), *at = method_copyArgumentType(m, 2);
+            BOOL ok = rt && at && !strcmp(rt, "v") && method_getNumberOfArguments(m) == 3 &&
+                      (isF3 ? (strncmp(at, "{", 1) == 0 && strstr(at, "=fff}") != NULL) : !strcmp(at, "f"));
+            free(rt); free(at);
+            if (!ok) { MSLogf(@"audio pools: %@ %@ has an unexpected type - left alone", NSStringFromClass(def), sn); continue; }
+            g_audioOrig[g_audioOrigN].cls = def; g_audioOrig[g_audioOrigN].sel = sel;
+            g_audioOrig[g_audioOrigN].orig = method_getImplementation(m); g_audioOrigN++;
+            method_setImplementation(m, isF3 ? (IMP)ms_audioSetF3 : (IMP)ms_audioSetF); n++;
+        }
+    }
+    MSLogf(@"audio pools: %d AVAudio setters run in their own autorelease pool", n);
+}
+/* Audio session: nothing set one up, so iOS used its default (SoloAmbient) and the ring/silent switch muted the game.
+ * Playback plays through silent mode. Start screen "Sound in silent mode" (CyPortSilentModeSound) / plist
+ * SilentModeSound = NO goes back to Ambient (follows the switch); "Mix with other audio" (CyPortMixAudio) / plist
+ * MixAudio keeps other apps' music playing. Set at launch and again at PLAY (the switches may have changed), and
+ * re-activated after a call or Siri interrupted it. AVFAudio through the runtime: the shim doesn't link it. */
+static void MSAudioSessionSetup(const char *why) {
+    static void *av; if (!av) av = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY);
+    Class c = NSClassFromString(@"AVAudioSession"); if (!c) { MSLogf(@"audio: no AVAudioSession"); return; }
+    id s = ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"sharedInstance"));
+    id sv = MSConfig()[@"SilentModeSound"], mv = MSConfig()[@"MixAudio"];
+    BOOL silentOK = [sv respondsToSelector:@selector(boolValue)] ? [sv boolValue] : MSPref(@"CyPortSilentModeSound", 1) != 0;
+    BOOL mix = [mv respondsToSelector:@selector(boolValue)] ? [mv boolValue] : MSPref(@"CyPortMixAudio", 0) != 0;
+    NSString *cat = silentOK ? @"AVAudioSessionCategoryPlayback" : (mix ? @"AVAudioSessionCategoryAmbient" : @"AVAudioSessionCategorySoloAmbient");
+    NSUInteger opts = silentOK && mix ? 1 /* MixWithOthers */ : 0;
+    NSError *e = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))objc_msgSend)(s, NSSelectorFromString(@"setCategory:mode:options:error:"), cat, @"AVAudioSessionModeDefault", opts, &e);
+    /* Bigger audio hardware buffer: iOS's default (~5 ms, 256 frames at 48 kHz) wakes the audio IO thread ~190 times a
+       second while the game's Wwise mixer makes 1024-frame (21 ms) blocks anyway; the IO thread used 10-13 % of a core
+       in gameplay. 20 ms means a quarter of the wake-ups, a little more audio latency, fewer dropouts when the phone is
+       busy. AudioBufferMs (macshim.plist, default 20, 0 = iOS's default). */
+    double bufMs = MSCfgD(@"AudioBufferMs", 20);
+    if (bufMs > 0) { NSError *eb = nil;
+        ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(s, NSSelectorFromString(@"setPreferredIOBufferDuration:error:"), bufMs / 1000.0, &eb); }
+    NSError *e2 = nil;
+    BOOL act = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(s, NSSelectorFromString(@"setActive:error:"), YES, &e2);
+    static int bsaid; if (bsaid++ < 3) MSLogf(@"audio: hardware buffer %.1f ms at %.0f Hz (asked %.0f ms)",
+        ((double (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"IOBufferDuration")) * 1000,
+        ((double (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"sampleRate")), bufMs);
+    MSLogf(@"audio (%s): %@%@ - %@%@%@", why, [cat substringFromIndex:22], opts ? @" + mix" : @"", silentOK ? @"plays in silent mode" : @"silent switch mutes the game",
+           ok ? @"" : [NSString stringWithFormat:@", category failed: %@", e.localizedDescription], act ? @"" : [NSString stringWithFormat:@", activate failed: %@", e2.localizedDescription]);
 }
 static void MSInstallBackgroundFreeze(void) {
+    MSInstallAudioPools();
+    dispatch_async(dispatch_get_main_queue(), ^{ MSAudioSessionSetup("launch"); });   /* once UIKit runs, not inside dyld */
+    [NSNotificationCenter.defaultCenter addObserverForName:@"AVAudioSessionInterruptionNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if ([n.userInfo[@"AVAudioSessionInterruptionTypeKey"] unsignedIntegerValue] != 0 /* Ended */) return;
+        MSAudioSessionSetup("after interruption");
+        NSArray *es; @synchronized (g_audioEngines) { es = g_audioEngines.allObjects; }
+        for (id e in es) if (!((BOOL (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"isRunning"))) { NSError *er = nil;
+            ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(e, NSSelectorFromString(@"startAndReturnError:"), &er); }
+    }];
     g_audioEngines = [NSHashTable weakObjectsHashTable];
     Class c = NSClassFromString(@"AVAudioEngine");
     Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(@"startAndReturnError:")) : NULL;
@@ -5793,10 +6931,141 @@ static void MSInstallBackgroundFreeze(void) {
     }];
 }
 
+/* ---------------------------------------------------------------- bundled plugins (ModSupport/)
+ * The plugin dylibs ship in Frameworks/ (signed with the app by Xcode, build.sh or any sideloader); their data ships in
+ * ModSupport/game/, a mirror of the game folder. At start: the data is copied into the game folder when the pack is new
+ * (a plugin seen for the first time goes to CyPort/disabled-plugins: off until the Mods screen turns it on), and every
+ * plugin folder gets a link <Name>/<dylib> -> the bundle's copy, so RED4ext's loader and the Mods screen work as with a
+ * plugin in Documents. The plugins find their data next to their own dylib (dladdr / _dyld_get_image_name): for the
+ * bundled images both answer with the link's path. */
+static NSDictionary<NSString *, NSString *> *g_plBundleToLink;            /* realpath of Frameworks/<dylib> -> link path */
+static os_unfair_lock g_plLock = OS_UNFAIR_LOCK_INIT;
+static int (*g_realDladdr)(const void *, Dl_info *);
+static const char *(*g_realImageName)(uint32_t);
+static const char *MSPluginLinkFor(const char *path) {
+    if (!path) return NULL;
+    os_unfair_lock_lock(&g_plLock); NSString *l = g_plBundleToLink[@(path)]; os_unfair_lock_unlock(&g_plLock);
+    return l.fileSystemRepresentation;                     /* the string lives as long as the dictionary (never replaced) */
+}
+static int ms_pl_dladdr(const void *a, Dl_info *i) {
+    int r = g_realDladdr(a, i); const char *l; if (r && (l = MSPluginLinkFor(i->dli_fname))) i->dli_fname = l; return r;
+}
+static const char *ms_pl_imageName(uint32_t k) { const char *n = g_realImageName(k), *l = MSPluginLinkFor(n); return l ?: n; }
+static void MSPluginPatchImports(const struct mach_header_64 *mh, const char *name) {
+    const struct load_command *lc = (const void *)(mh + 1); intptr_t slide = 0; int n = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue; const struct segment_command_64 *sg = (const void *)lc;
+        if (!strcmp(sg->segname, "__TEXT")) slide = (intptr_t)mh - (intptr_t)sg->vmaddr;
+        const struct section_64 *s = (const void *)(sg + 1);
+        for (uint32_t j = 0; j < sg->nsects; j++, s++) {
+            uint32_t t = s->flags & SECTION_TYPE; if (t != S_NON_LAZY_SYMBOL_POINTERS && t != S_LAZY_SYMBOL_POINTERS) continue;
+            void **p = (void **)(s->addr + slide);
+            for (size_t k = 0; k < s->size / sizeof(void *); k++) {
+                void *v = p[k], *w = v == (void *)g_realDladdr ? (void *)ms_pl_dladdr : v == (void *)g_realImageName ? (void *)ms_pl_imageName : NULL;
+                if (!w) continue;
+                vm_protect(mach_task_self(), (vm_address_t)&p[k], sizeof(void *), 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                p[k] = w; n++;
+            }
+        }
+    }
+    MSLogf(@"mod support: %s finds its folder through the link (%d imports)", strrchr(name, '/') ? strrchr(name, '/') + 1 : name, n);
+}
+static void MSPluginImageAdded(const struct mach_header *mh, intptr_t slide) {
+    Dl_info i; if (!g_realDladdr(mh, &i) || !MSPluginLinkFor(i.dli_fname)) return;
+    MSPluginPatchImports((const struct mach_header_64 *)mh, i.dli_fname);
+}
+/* the Mods screen's folder (shim/ModManager.swift ModStore.init): next to the game folder, else Documents/CyPort */
+static NSString *MSModFolder(NSString *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *c = [root.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"CyPort"], *probe = [c stringByAppendingPathComponent:@".probe"];
+    if ([fm createDirectoryAtPath:c withIntermediateDirectories:YES attributes:nil error:nil] && [fm createFileAtPath:probe contents:[NSData data] attributes:nil]) {
+        [fm removeItemAtPath:probe error:nil]; return c;
+    }
+    return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"CyPort"];
+}
+static BOOL MSHookSitesBaked(void) { return g_bhSlot[MS_BH_WINMAIN] && g_bhSlot[MS_BH_ADDSTATE]; }
+/* YES when RED4ext may load (the bundled plugins are set up, or the app has no plugin pack) */
+static BOOL MSModSupportPrepare(NSString *root) {
+    NSString *ms = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"ModSupport"], *fw = NSBundle.mainBundle.privateFrameworksPath;
+    NSData *md = [NSData dataWithContentsOfFile:[ms stringByAppendingPathComponent:@"manifest.json"]];
+    NSDictionary *man = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (![man isKindOfClass:NSDictionary.class]) { [ud removeObjectForKey:@"CyPortModPlugins"]; return YES; }   /* no pack: Documents plugins as before */
+    if (MSIsMultiGame() || !MSHookSitesBaked()) {
+        [ud setObject:@"nohooks" forKey:@"CyPortModPlugins"];
+        MSLogf(@"mod support: the plugins are in the app, but this game program has no hook sites (they need Cyberpunk 2.5.0 from Steam, in an app built for that one version) - plugins stay off");
+        return NO;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *cy = MSModFolder(root), *off = [cy stringByAppendingPathComponent:@"disabled-plugins"], *live = [root stringByAppendingPathComponent:@"red4ext/plugins"];
+    [fm createDirectoryAtPath:off withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:live withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableDictionary<NSString *, NSString *> *dylibOf = [NSMutableDictionary dictionary];
+    for (NSDictionary *p in man[@"plugins"]) if ([p isKindOfClass:NSDictionary.class] && [p[@"name"] length] && [p[@"dylib"] length]) dylibOf[p[@"name"]] = p[@"dylib"];
+    /* a plugin's folder: where it is now (on or off); one seen for the first time starts off */
+    NSString *(^home)(NSString *) = ^NSString *(NSString *name) {
+        NSString *l = [live stringByAppendingPathComponent:name];
+        return [fm fileExistsAtPath:l] ? l : [off stringByAppendingPathComponent:name];
+    };
+    /* 1. data, when the pack changed (user files such as CET's config, mods and logs are not in the mirror) */
+    NSString *stampPath = [cy stringByAppendingPathComponent:@"modsupport.json"];
+    NSData *sd = [NSData dataWithContentsOfFile:stampPath];
+    NSDictionary *stamp = sd ? [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil] : nil;
+    NSString *pack = [man[@"pack"] description] ?: @"?";
+    if (![stamp isKindOfClass:NSDictionary.class] || ![[stamp[@"pack"] description] isEqual:pack]) {
+        NSString *src = [ms stringByAppendingPathComponent:@"game"]; int files = 0, fails = 0;
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:src];
+        for (NSString *rel in en) {
+            if (![en.fileAttributes[NSFileType] isEqual:NSFileTypeRegular]) continue;
+            NSArray *c = rel.pathComponents; NSString *dst;
+            if (c.count > 3 && [c[0] isEqual:@"red4ext"] && [c[1] isEqual:@"plugins"])
+                dst = [home(c[2]) stringByAppendingPathComponent:[NSString pathWithComponents:[c subarrayWithRange:NSMakeRange(3, c.count - 3)]]];
+            else dst = [root stringByAppendingPathComponent:rel];
+            [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            [fm removeItemAtPath:dst error:nil];
+            if ([fm copyItemAtPath:[src stringByAppendingPathComponent:rel] toPath:dst error:nil]) files++; else fails++;
+        }
+        [[NSJSONSerialization dataWithJSONObject:@{ @"pack": pack } options:0 error:nil] writeToFile:stampPath atomically:YES];
+        MSLogf(@"mod support: plugin pack %@ unpacked (%d files%@)", pack, files, fails ? [NSString stringWithFormat:@", %d FAILED", fails] : @"");
+    }
+    /* 2. links to the bundle's dylibs (the bundle path changes with every app update) */
+    NSMutableDictionary *map = [NSMutableDictionary dictionary]; NSMutableArray *on = [NSMutableArray array];
+    for (NSString *name in dylibOf) {
+        NSString *dir = home(name), *link = [dir stringByAppendingPathComponent:dylibOf[name]], *target = [fw stringByAppendingPathComponent:dylibOf[name]];
+        if (![fm fileExistsAtPath:target]) { MSLogf(@"mod support: %@ missing from the app", dylibOf[name]); continue; }
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm removeItemAtPath:link error:nil];
+        if (![fm createSymbolicLinkAtPath:link withDestinationPath:target error:nil]) { MSLogf(@"mod support: link for %@ FAILED", name); continue; }
+        char rp[PATH_MAX]; if (realpath(target.fileSystemRepresentation, rp))
+            map[@(rp)] = [[live stringByAppendingPathComponent:name] stringByAppendingPathComponent:dylibOf[name]];
+        if ([dir hasPrefix:live]) [on addObject:name];
+    }
+    os_unfair_lock_lock(&g_plLock); g_plBundleToLink = [map copy]; os_unfair_lock_unlock(&g_plLock);
+    g_realDladdr = dlsym(RTLD_DEFAULT, "dladdr"); g_realImageName = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+    if (g_realDladdr && g_realImageName) _dyld_register_func_for_add_image(MSPluginImageAdded);
+    [ud setObject:@"ok" forKey:@"CyPortModPlugins"];
+    MSLogf(@"mod support: %lu bundled plugins, on: %@", (unsigned long)dylibOf.count, on.count ? [on componentsJoinedByString:@", "] : @"none");
+    return YES;
+}
+
+/* RED4ext (iOS build, Frameworks/RED4ext.dylib): loaded once the game folder is known and before the game's main(),
+ * like DYLD_INSERT_LIBRARIES on macOS. Its hooks go through the baked slots (MSBakedHookAttach). RED4ext = NO skips it. */
+static void MSLoadRED4ext(void) {
+    if (MSIsMultiGame()) { MSModSupportPrepare(nil); return; }      /* only tells the Mods screen why the plugins are off */
+    if (MSConfig()[@"RED4ext"] && ![MSConfig()[@"RED4ext"] boolValue]) return;
+    NSString *p = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"RED4ext.dylib"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:p]) return;
+    if (!MSHookSitesBaked()) { MSLogf(@"RED4ext: not loaded, this game program has no hook sites (Steam Mac 2.5.0 only)"); MSModSupportPrepare(nil); return; }
+    NSString *root = MSDataRoot();
+    if (root && !MSModSupportPrepare(root)) return;
+    void *h = dlopen(p.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    MSLogf(@"RED4ext: %s", h ? "loaded" : dlerror());
+}
+
 __attribute__((constructor)) static void MSInit(void) {
     @autoreleasepool {
         MSOpenLog();
-        if (!MSIsMultiGame()) MSInstallFreeHook();            /* several versions: after MacShimMain loaded the game */
+        if (!MSIsMultiGame()) { MSInstallFreeHook(); MSInstallBakedHooks(); }   /* several versions: after MacShimMain loaded the game */
         MSInstallBackgroundFreeze();
         if (getenv("MACSHIM_PROBE_VA")) MSProbeVA();
         NSFileManager *fm = NSFileManager.defaultManager; NSString *internal = MSInternalRoot();
@@ -5811,6 +7080,7 @@ __attribute__((constructor)) static void MSInit(void) {
             if (!g_external) for (NSString *d in @[ @"r6/cache", @"r6/config" ]) [fm createDirectoryAtPath:[root stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
             chdir(root.fileSystemRepresentation);
             MSLogf(@"game folder (%@): %@", g_external ? @"external" : @"internal", root);
+            MSLoadRED4ext();
         } else MSLogf(@"no game folder yet - setup screen will appear when the game starts");
         MSAddMacAPIs();
         MSHookGameWindow();
@@ -6387,8 +7657,28 @@ int ms_BinkStartAsyncThread(int thread, const void *param) {
    fitted to iOS's per-app limit (MSFitMemSizeGB). The real size stays in g_realMemBytes for the launch log. */
 static double MSReportedMemGB(void) { double m = [MSConfig()[@"MemSizeGB"] doubleValue]; return m > 0 ? m : MSFitMemSizeGB(); }
 static unsigned long long ms_physMem(id self, SEL _cmd) { return (unsigned long long)(MSReportedMemGB() * 1073741824.0); }
+/* Memory headroom by default where it is needed: phones with 10 GB+ of RAM whose per-app limit is only ~6 GB (iPhone Air /
+   17 Pro (Max) inside LiveContainer or without the full entitlement). Metal promises them more GPU memory than iOS lets
+   the app use, and the game was killed at character creation with ~60 MB left (issue #19: told 7 GB, footprint 6.08 GB
+   at a 6.0 GB limit). Decided once, only while the start screen switch was never touched (CyPortMemoryHeadroom unset);
+   CyPortHeadroomAuto remembers it for the start screen's "Restore defaults". 8 GB phones (6 GB limit, Metal 5.3 GB)
+   and 12 GB phones with the full 8 GB limit keep the old default. HeadroomAuto = NO in macshim.plist turns this off. */
+static void MSHeadroomAutoDecide(void) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    size_t avail = os_proc_available_memory(); if (!avail || [MSConfig()[@"HeadroomAuto"] isEqual:@NO]) return;
+    task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return;
+    double limGB = (avail + v.phys_footprint) / 1073741824.0, ramGB = g_realMemBytes / 1073741824.0;
+    BOOL want = ramGB >= 10 && limGB <= 6.5;
+    [u setBool:want forKey:@"CyPortHeadroomAuto"];
+    if (want && ![u objectForKey:@"CyPortMemoryHeadroom"]) {
+        [u setBool:YES forKey:@"CyPortMemoryHeadroom"];
+        MSLogf(@"memory headroom: switched on for this phone (%.1f GB of RAM but iOS lets the app use only %.2f GB) - can be turned off on the start screen", ramGB, limGB);
+    }
+}
 __attribute__((constructor)) static void MSInstallMemSize(void) {
     g_realMemBytes = NSProcessInfo.processInfo.physicalMemory;
+    MSHeadroomAutoDecide();
     if (MSReportedMemGB() <= 0) return;
     method_setImplementation(class_getInstanceMethod(NSProcessInfo.class, @selector(physicalMemory)), (IMP)ms_physMem);
 }
@@ -6490,7 +7780,15 @@ __attribute__((visibility("default"))) int MacShimMain(int argc, char **argv) {
     }];
     NSDictionary *pick = nil; NSString *why = nil;
     NSString *root = MSDataRoot();
-    NSNumber *rs = root ? [NSFileManager.defaultManager attributesOfItemAtPath:[root stringByAppendingPathComponent:@"r6/cache/final.redscripts"] error:nil][NSFileSize] : nil;
+    NSString *rsPath = root ? [root stringByAppendingPathComponent:@"r6/cache/final.redscripts"] : nil;
+    if (root) {      /* script mods compiled by the mod manager: its copy of the game's own blob tells the version */
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        for (NSString *d in @[ [root.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"CyPort"], [docs stringByAppendingPathComponent:@"CyPort"] ]) {
+            NSString *o = [d stringByAppendingPathComponent:@"final.redscripts.original"];
+            if ([NSFileManager.defaultManager fileExistsAtPath:[d stringByAppendingPathComponent:@"compiled-here"]] && [NSFileManager.defaultManager fileExistsAtPath:o]) { rsPath = o; break; }
+        }
+    }
+    NSNumber *rs = rsPath ? [NSFileManager.defaultManager attributesOfItemAtPath:rsPath error:nil][NSFileSize] : nil;
     if (rs) for (NSDictionary *v in vers) if ([v[@"plist"][@"redscriptsSize"] isEqual:rs]) { pick = v; why = @"matches the game data"; break; }
     if (!pick) {
         NSString *want = [NSUserDefaults.standardUserDefaults stringForKey:@"CyPortGameVersion"];
@@ -6519,7 +7817,7 @@ __attribute__((visibility("default"))) int MacShimMain(int argc, char **argv) {
         if (lc->cmd == LC_MAIN) g_gameMain = (char *)mh + ((const struct entry_point_command *)lc)->entryoff;
     if (!g_gameMain) { MSLogf(@"starter: the game program has no entry point"); abort(); }
     MSLogf(@"starter: game program %s loaded at %p (slide %#lx)", MSGame()->name, g_gameHeader, (long)MSGameSlide());
-    MSInstallFreeHook();
+    MSInstallFreeHook(); MSInstallBakedHooks();
     const char *apple[] = { NULL };
     return ((int (*)(int, char **, char **, const char **))g_gameMain)(argc, argv, environ, apple);
 }
