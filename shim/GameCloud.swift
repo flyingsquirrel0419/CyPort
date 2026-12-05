@@ -641,16 +641,31 @@ enum SteamCloud {
             GameCloud.log("Steam: closed upload batch \(id) left open by an earlier upload")
             return true
         }
+        // Steam may answer Busy (10) while another session is still closing. Retry the batch
+        // creation only, before uploading any files, and leave saves for the next sync if it persists.
+        func beginBatch() async throws -> UInt64 {
+            for attempt in 0..<3 {
+                do { return try await cm.service("Cloud.BeginAppUploadBatch#1", b, authed: true).u(1) ?? 0 }
+                catch let error as SteamResult where error.code == 10 && attempt < 2 {
+                    GameCloud.log("Steam: busy (10) - retrying save upload in 5 s")
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+                catch let error as SteamResult where error.code == 10 {
+                    throw StoreError("Steam is busy. Close Cyberpunk 2077 on other devices, then sync again. Your saves remain on this device.")
+                }
+            }
+            throw StoreError("Steam is busy. Try syncing again later.")
+        }
         _ = await closeStale()
         let batch: UInt64
-        do { batch = try await cm.service("Cloud.BeginAppUploadBatch#1", b, authed: true).u(1) ?? 0 }
+        do { batch = try await beginBatch() }
         catch let e as SteamResult where e.code == 108 {
             // Steam still counts earlier uploads as pending: wait a little longer each time (10, 20, 40 s)
             var got: UInt64? = nil, wait: UInt64 = 10
             while got == nil {
                 GameCloud.log("Steam: too many uploads pending (108) - waiting \(wait) s for Steam to drop them, then trying again")
                 try await Task.sleep(nanoseconds: wait * 1_000_000_000)
-                do { got = try await cm.service("Cloud.BeginAppUploadBatch#1", b, authed: true).u(1) ?? 0 }
+                do { got = try await beginBatch() }
                 catch let e as SteamResult where e.code == 108 && wait < 40 { wait *= 2 }
             }
             batch = got!
