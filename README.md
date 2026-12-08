@@ -185,8 +185,8 @@ while loading. If it is killed with no crash log, the memory limit is still the 
   The system Metal HUD (Settings → Developer → Graphics HUD) is independent of this.
 - **Smooth frame pacing** (on by default) – when the phone can't keep up with the game's frame cap, frames alternate between
   17 and 25 ms and the game feels choppy even at a good FPS. CyPort then holds the highest *even* rate it really keeps up with –
-  120, 60, 40 or 30 FPS, never above the game's own setting – and now and then tries the next step up. The FPS overlay shows
-  `actual/target`.
+  120, 60, 40 or 30 FPS, never above the game's own setting – and now and then tries the next step up. Higher-rate trials
+  pause while the phone is hot or the app has less than 512 MiB of memory headroom. The FPS overlay shows `actual/target`.
 - **Low-latency input** (off by default) – the game reads your input only when at most one frame is still on the GPU, so controls
   react about a frame sooner. Costs a few FPS when the GPU is the limit.
 - **Look sensitivity** – how fast swiping turns the camera (0.25× – 4×).

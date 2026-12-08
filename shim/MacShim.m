@@ -38,6 +38,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include "PadLayout.h"
+#include "PerfPolicy.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -93,6 +94,8 @@ static _Atomic double g_mqBeat, g_mqAsked;
    the user went to the Home Screen, slowing the phone down. Opening the app again continues where it was (unless iOS
    needed the memory and closed it). */
 static _Atomic BOOL g_inBackground;
+static _Atomic BOOL g_memoryWarningPending;
+static _Atomic size_t g_pacingMemoryAvailable = SIZE_MAX; /* SIZE_MAX until the progress worker has sampled it */
 static NSHashTable *g_audioEngines;
 static BOOL MSMacOS26On(void); static int g_mac26;
 static _Atomic BOOL g_smoothStop;              /* frame generation went on while playing: smooth pacing stops now */
@@ -4053,7 +4056,13 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
     int was = step; NSString *why = nil;
     if (tOut - winStart >= 1 && n >= 10) {
         double frac = (double)late / n;
-        if (probing) {
+        size_t available = g_pacingMemoryAvailable;
+        BOOL canProbe = (!probing && !(step < top && probeAt > 0 && tOut >= probeAt))
+            || MSPerfCanProbe(MSIsHot(), available != SIZE_MAX, available);
+        if (probing && !canProbe) {
+            step = probeFrom; probing = 0; badWins = 0; probeAt = tOut + backoff;
+            why = @"smooth: probe stopped while hot or low on memory";
+        } else if (probing) {
             if (frac > 0.08) { step = probeFrom; probing = 0; backoff = fmin(backoff * 2, 160); probeAt = tOut + backoff;
                                why = [NSString stringWithFormat:@"smooth: %d FPS not kept (%.0f%% late), next try in %.0f s", was, 100 * frac, backoff]; }
             else if (++probeWins >= 3) { probing = 0; backoff = 20; probeAt = tOut + 20;
@@ -4065,7 +4074,7 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
                 badWins = 0;
             }
         } else badWins = 0;
-        if (!probing && step < top && probeAt > 0 && tOut >= probeAt) {
+        if (!probing && canProbe && step < top && probeAt > 0 && tOut >= probeAt) {
             int higher = top; for (int i = 3; i >= 0; i--) if (steps[i] > step && steps[i] <= top && maxHz % steps[i] == 0) { higher = steps[i]; break; }
             probing = 1; probeFrom = step; probeWins = 0; step = higher; why = [NSString stringWithFormat:@"smooth: trying %d FPS", higher];
         }
@@ -6147,12 +6156,18 @@ static void MSStartReadProgress(void) {
             /* malloc_zone_pressure_relief locks malloc's zones while it walks them (the game allocates from many
                threads); in long sessions it ran every 3 s for minutes and freed 0 MB every time. Wait longer after
                each try that gets (almost) nothing: 3 s, 6, 12 ... up to 60 s; a try that frees 16 MB+ resets it. */
+            // iOS warnings can arrive in bursts. The progress worker owns the only relief path;
+            // the notification handler never walks allocator locks on the UIKit thread.
+            g_pacingMemoryAvailable = avail;
             static double lastRelief, reliefGap = 3; static int reliefN;
-            if (avail && avail < ((size_t)640 << 20) && now - lastRelief > reliefGap) {
-                lastRelief = now; double r0 = CACurrentMediaTime(); size_t got = malloc_zone_pressure_relief(NULL, 0); double took = CACurrentMediaTime() - r0;
-                reliefGap = got >= ((size_t)16 << 20) ? 3 : fmin(reliefGap * 2, 60);
-                if (reliefN++ < 20) MSLogf(@"memory: only %.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages in %.1f ms, next try in %.0f s",
-                                           avail / 1048576.0, mem, got / 1048576.0, took * 1000, reliefGap);
+            BOOL warning = atomic_exchange(&g_memoryWarningPending, NO);
+            if (MSPerfShouldRelieve(warning, avail, now, lastRelief, reliefGap)) {
+                double r0 = CACurrentMediaTime(); size_t got = malloc_zone_pressure_relief(NULL, 0);
+                lastRelief = CACurrentMediaTime();
+                reliefGap = MSPerfNextReliefGap(got, reliefGap);
+                if (reliefN++ < 20) MSLogf(@"memory: relief (%@, %.0f MB left, footprint %.0f MB) released %.0f MB in %.1f ms, next try in %.0f s",
+                                           warning ? @"iOS warning" : @"low headroom", avail / 1048576.0, mem,
+                                           got / 1048576.0, (lastRelief - r0) * 1000, reliefGap);
             }
             if (tick % 2 == 1) { fps = (fr - frLast) / (now - frT); frLast = fr; frT = now; }
             if (tick % 10 == 9) {
@@ -7102,9 +7117,8 @@ __attribute__((constructor)) static void MSInit(void) {
         MSMainAsync(^{
             MSHookControllerEffects();
             [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-                static int k; size_t got = malloc_zone_pressure_relief(NULL, 0);
-                if (k++ < 20) MSLogf(@"memory warning from iOS (footprint %.0f MB, %.0f MB left) - released %.0f MB of free malloc pages",
-                                     MSFootprintMB(), os_proc_available_memory() / 1048576.0, got / 1048576.0);
+                g_memoryWarningPending = YES;
+                MSStartReadProgress();
             }];
             if (GCKeyboard.coalescedKeyboard) MSAttachKeyboard(GCKeyboard.coalescedKeyboard);
             [NSNotificationCenter.defaultCenter addObserverForName:GCKeyboardDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { MSAttachKeyboard(n.object); }];

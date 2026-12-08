@@ -28,6 +28,8 @@ jobs:
 
       - name: Test on-screen controller layout
         run: tools/test_pad_layout.sh
+      - name: Test iPhone performance policy
+        run: tools/test_perf_policy.sh
 
       - name: Test on-device retargeting against ios_retarget.py
         # a real arm64 macOS executable (ripgrep) with the game's patch sites planted in it
