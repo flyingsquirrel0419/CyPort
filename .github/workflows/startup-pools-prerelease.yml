@@ -21,7 +21,7 @@ jobs:
           SHIM_ONLY=1 OUT="$RUNNER_TEMP/shim" ./build.sh
           mkdir -p dist
           cp "$RUNNER_TEMP/shim/Frameworks/libMacShim.dylib" dist/
-          xcrun lipo -verify_arch arm64 dist/libMacShim.dylib
+          test "$(xcrun lipo -archs dist/libMacShim.dylib)" = arm64
           xcrun vtool -show-build dist/libMacShim.dylib | grep -E 'platform[[:space:]]+IOS'
           strings -a dist/libMacShim.dylib > "$RUNNER_TEMP/shim-strings.txt"
           grep -F 'retrying with compact bounds' "$RUNNER_TEMP/shim-strings.txt"
