@@ -38,6 +38,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include "PadLayout.h"
+#include "PoolReservation.h"
 #import "SavePathPolicy.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -3212,7 +3213,6 @@ static NSString *MSBacktraceStr(int depth) {
  * real end. No overlap, nothing above the VA limit, and ~20 GB of the 64 GB region stays free for the GPU driver
  * (IOGPU command-buffer storage) and malloc. Without that headroom the first render pass aborted in
  * IOGPUMetalCommandBufferStorageAllocResourceAtIndex. */
-typedef struct { void *p; uintptr_t end; } MSMapRet;      /* returned in x0 / x1 */
 typedef struct { uintptr_t base; size_t real, asked, guard; } MSPool;
 static MSPool g_pools[16]; static int g_npools;
 static BOOL MSIsPatchedPoolSite(void *ra) {
@@ -3275,22 +3275,32 @@ static MSMapRet MSMmapBody(void *addr, size_t len, int prot, int flags, int fd, 
                    MSCallerIsMainExe(ra), dl ? di.dli_fbase : NULL, MSMainExeHeader(), poolSite, i[0], i[1], i[2]);
         }
     }
-    if (poolSite) MSVAInit();
-    if (poolSite && !g_vaCompact && ![MSConfig()[@"PatchedPools"] boolValue]) poolSite = NO;
     if (poolSite) {
+        MSVAInit();
+        BOOL compact = g_vaCompact;
+        if (!compact && ![MSConfig()[@"PatchedPools"] boolValue]) {
+            /* A successful high-address probe does not guarantee a full-sized
+               reservation fits, especially inside a host such as LiveContainer. */
+            id force = MSConfig()[@"CompactPools"];
+            MSMapRet result;
+            if (MSPoolTryFull(kmmap, len, prot, flags, fd, off, !force || [force boolValue], &result))
+                return result;
+            compact = YES;
+            MSLogf(@"pool reservation %.2f GB did not fit in normal layout; retrying with compact bounds", len / 1073741824.0);
+        }
         /* per-pool override: PoolCap16GB, PoolCap64GB, ... (by the size the engine asked for), else PoolCapGB */
-        double capGB = MSCfgD([NSString stringWithFormat:@"PoolCap%zuGB", len >> 30], MSCfgD(@"PoolCapGB", g_vaCompact ? MSCompactCapGB(len) : 8));
+        double capGB = MSCfgD([NSString stringWithFormat:@"PoolCap%zuGB", len >> 30], MSCfgD(@"PoolCapGB", compact ? MSCompactCapGB(len) : 8));
         size_t cap = (size_t)(capGB * 1073741824.0) & ~(size_t)0x3fff, real = len < cap ? len : cap, min = (size_t)256 << 20;
         /* a shrunk pool gets a no-access guard behind it: an engine that writes past the end it was told then faults
            right there (and the crash log names the pool) instead of silently corrupting the next pool */
-        size_t guard = real < len ? (size_t)(MSCfgD(@"PoolGuardMB", g_vaCompact ? 16 : 512) * 1048576.0) & ~(size_t)0x3fff : 0;
+        size_t guard = real < len ? (size_t)(MSCfgD(@"PoolGuardMB", compact ? 16 : 512) * 1048576.0) & ~(size_t)0x3fff : 0;
         void *p = MAP_FAILED;
         /* Keep pools below 64 GB like on macOS (where big mmaps land around 0x3_0000_0000): left to itself iOS puts
            them at 0x70_0000_0000+, and the engine's allocators corrupt their free lists with pointers that high
            (tagged/packed pointers that assume ~36-bit addresses). First fit from 8 GB up, 1 GB steps. */
         /* Each pool on a boundary of its own (power-of-two) size, like the engine's allocators may assume when they
            round an address down to find a block header. Placed upward from 0x70_0000_0000 by hint. */
-        if (g_vaCompact && ![MSConfig()[@"PoolAlign"] isEqual:@NO]) {
+        if (compact && ![MSConfig()[@"PoolAlign"] isEqual:@NO]) {
             /* compact: anywhere the kernel has room, still on a boundary of the pool's own (power-of-two) size -
                over-reserve by the alignment, then give back the head and the tail */
             size_t al = (size_t)1 << 20; while (al < real && al < ((size_t)8 << 30)) al <<= 1;
@@ -3302,7 +3312,7 @@ static MSMapRet MSMmapBody(void *addr, size_t len, int prot, int flags, int fd, 
                 p = (void *)a;
             } else MSLogf(@"pool of %.2f GB (+%zu MB alignment): no room - trying smaller", real / 1073741824.0, al >> 20);
         }
-        if (!g_vaCompact && ![MSConfig()[@"PoolAlign"] isEqual:@NO]) {
+        if (!compact && ![MSConfig()[@"PoolAlign"] isEqual:@NO]) {
             static uintptr_t next = (uintptr_t)0x7000000000;
             size_t al = (size_t)1 << 20; while (al < real && al < ((size_t)8 << 30)) al <<= 1;
             for (int tries = 0; tries < 64 && p == MAP_FAILED; tries++) {
@@ -3349,7 +3359,7 @@ static MSMapRet MSMmapBody(void *addr, size_t len, int prot, int flags, int fd, 
             if (g_npools < 16) g_pools[g_npools++] = (MSPool){ (uintptr_t)p, real, len, guard };
             MSLogf(@"pool reservation %.2f GB -> %.2f GB at %p (engine told the real end)%@ from %@", len / 1073741824.0, real / 1073741824.0, p,
                    guard ? [NSString stringWithFormat:@", %zu MB guard behind it", guard >> 20] : @"", MSBacktraceStr(8));
-            return (MSMapRet){ p, (uintptr_t)p + real };
+            return MSPoolMappedRange(p, real);
         }
         MSLogf(@"pool reservation %.2f GB FAILED even at %.0f MB (errno %d)", len / 1073741824.0, min / 1048576.0, errno);
         errno = ENOMEM; return (MSMapRet){ MAP_FAILED, 0 };

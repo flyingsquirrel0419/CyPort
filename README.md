@@ -372,6 +372,7 @@ agent), which did most of the analysis, debugging and implementation in long int
 ---
 
 ## Troubleshooting
+- **LiveContainer crashes before the import screen with game 2.51:** this branch retries a failed full-sized reservation for a recognized game pool with compact bounds. Rebuild from source on macOS with `REBUILD_SHIM=1` (the branch default). The bundled prebuilt shim does not include this change. A launch test can stop at the import screen without downloading game data; look for `retrying with compact bounds` and `engine told the real end` in `macshim.log` if the full reservation fails. This does not grant an iOS memory entitlement.
 - **Crashes right at launch / before the start screen:** check the entitlements of the installed app
   (`codesign -d --entitlements - CyPort.app`) – *Increased Memory Limit* must be there (free Apple ID: see *Free Apple ID*).
 - **LiveContainer: `Symbol not found: _AUGraphAddNode … Expected in: CoreHaptics`:** the IPA was built with an older CyPort;
