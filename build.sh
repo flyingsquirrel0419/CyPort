@@ -3,6 +3,7 @@
 #
 #   GAME_APP="/path/to/Cyberpunk 2077/Cyberpunk2077.app" ./build.sh
 #
+# Build just the patched shim, with no game files: SHIM_ONLY=1 OUT=build/shim ./build.sh
 # Optional env:  BUNDLE_ID=com.you.cp2077   PROFILE=/path/x.mobileprovision   SIGN_ID="Apple Development: Name (TEAMID)"
 #                -> with SIGN_ID (+PROFILE) it signs here, entitlements generated from the profile; DEVICE=<udid> also installs.
 #                ENT=app/entitlements-memory.plist + ENT_FROM_PROFILE=0 to use a fixed entitlements file instead.
@@ -11,9 +12,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Several game versions in ONE app: GAME_APPS="/path/2.31a/Cyberpunk2077.app|/path/2.5/Cyberpunk2077.app" - each goes into
 # Games/<version>/ and the app starts the one that fits the game data it finds (see MacShimMain in shim/MacShim.m).
+SHIM_ONLY="${SHIM_ONLY:-0}"
 GAME_APPS="${GAME_APPS:-}"
 if [ -n "$GAME_APPS" ]; then IFS='|' read -ra GAME_LIST <<< "$GAME_APPS"; GAME_APP="${GAME_LIST[${#GAME_LIST[@]}-1]}"; fi
-GAME_APP="${GAME_APP:?set GAME_APP to the Cyberpunk2077.app folder (or GAME_APPS to several, separated by |)}"
+if [ "$SHIM_ONLY" != 1 ]; then
+  GAME_APP="${GAME_APP:?set GAME_APP to the Cyberpunk2077.app folder (or GAME_APPS to several, separated by |)}"
+fi
 BUNDLE_ID="${BUNDLE_ID:-com.example.cyport}"
 ENT="${ENT:-$HERE/app/entitlements-basic.plist}"
 # Output (override with OUT=/some/folder)
@@ -22,11 +26,16 @@ mkdir -p "$OUT" || { echo "cannot create $OUT"; exit 1; }
 APP="$OUT/Payload/Cyberpunk2077.app"
 SDK_CACHE="${SDK_CACHE:-$OUT/.ios-sdk}"
 echo "==> output folder: $OUT"
-[ -f "$GAME_APP/Contents/MacOS/Cyberpunk2077" ] || { echo "not found: $GAME_APP/Contents/MacOS/Cyberpunk2077"; exit 1; }
-rm -rf "$OUT/Payload" "$OUT"/*.ipa; mkdir -p "$APP/Frameworks"   # only our own outputs are cleared
+if [ "$SHIM_ONLY" = 1 ]; then
+  APP="$OUT"
+else
+  [ -f "$GAME_APP/Contents/MacOS/Cyberpunk2077" ] || { echo "not found: $GAME_APP/Contents/MacOS/Cyberpunk2077"; exit 1; }
+  rm -rf "$OUT/Payload" "$OUT"/*.ipa
+fi
+mkdir -p "$APP/Frameworks"
 
 # The bundled 1.7 prebuilt predates the startup-pool fix. Compile this branch by default.
-if [ "${REBUILD_SHIM:-1}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
+if [ "$SHIM_ONLY" = 1 ] || [ "${REBUILD_SHIM:-1}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
   command -v clang >/dev/null || { echo "Xcode command line tools required: xcode-select --install"; exit 1; }
 # ---- find an iOS SDK: $SDK, Xcode, Theos, or download the standalone iPhoneOS 16.5 SDK (no Xcode needed)
 find_sdk() {
@@ -77,6 +86,10 @@ rm -f "$APP/Frameworks/Launcher.o"
 else
   echo "==> 1/4 using prebuilt MacShim (does not include the startup-pool fix; use REBUILD_SHIM=1)"
   cp "$HERE/prebuilt/libMacShim.dylib" "$APP/Frameworks/libMacShim.dylib"
+fi
+if [ "$SHIM_ONLY" = 1 ]; then
+  echo "==> rebuilt shim: $APP/Frameworks/libMacShim.dylib"
+  exit 0
 fi
 rm -rf "$APP"/Frameworks/*.dSYM
 # The iOS SDK version stamped into the game: iOS shows an app at a newer iPhone's real screen size only when the app says

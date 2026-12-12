@@ -1,0 +1,36 @@
+name: CyPort 1.7 startup patch prerelease
+on:
+  push:
+    branches: [fix/cyport-251-startup-pools]
+    paths: ['.github/workflows/startup-pools-prerelease.yml']
+permissions:
+  contents: write
+jobs:
+  build-and-release:
+    if: github.repository == 'flyingsquirrel0419/CyPort'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test pool reservation
+        run: |
+          xcrun clang -std=c11 -Wall -Wextra -Werror tools/tests/test_pool_reservation.c -o "$RUNNER_TEMP/pool-test"
+          "$RUNNER_TEMP/pool-test"
+      - name: Build arm64 iOS shim without game files
+        run: |
+          set -euo pipefail
+          SHIM_ONLY=1 OUT="$RUNNER_TEMP/shim" ./build.sh
+          mkdir -p dist
+          cp "$RUNNER_TEMP/shim/Frameworks/libMacShim.dylib" dist/
+          xcrun lipo -verify_arch arm64 dist/libMacShim.dylib
+          xcrun vtool -show-build dist/libMacShim.dylib | grep -E 'platform[[:space:]]+IOS'
+          strings -a dist/libMacShim.dylib > "$RUNNER_TEMP/shim-strings.txt"
+          grep -F 'retrying with compact bounds' "$RUNNER_TEMP/shim-strings.txt"
+          grep -Fx 'MSSwiftLauncher' "$RUNNER_TEMP/shim-strings.txt"
+          cp tools/apply_startup_shim.py dist/
+          (cd dist && shasum -a 256 libMacShim.dylib apply_startup_shim.py > SHA256SUMS.txt)
+      - name: Publish tagged test prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.7-startup-pools-test.1 dist/libMacShim.dylib dist/apply_startup_shim.py dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --prerelease --latest=false --title "CyPort 1.7 startup pools test 1" --notes-file docs/startup-pools-prerelease.md
