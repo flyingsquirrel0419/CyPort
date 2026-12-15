@@ -2653,19 +2653,41 @@ int ms_NSGetExecutablePath(char *buf, uint32_t *size) {
     return 0;
 }
 
-/* How this copy was installed, so a tester's log says it at once: which memory entitlements the app really got
-   (what the signer granted, not what the IPA asked for), the signing account (free = profile valid 7 days),
-   SideStore / AltStore (bundle id with a team suffix) and LiveContainer (the game inside another app's process). */
+/* Read the running process, not the guest bundle or its embedded profile.
+   Inside LiveContainer this is the host's effective entitlement. */
+static NSString *MSProcessEntitlement(NSString *key) {
+    typedef CFTypeRef (*TaskCreate)(CFAllocatorRef);
+    typedef CFTypeRef (*TaskEnt)(CFTypeRef, CFStringRef, CFErrorRef *);
+    TaskCreate create = (TaskCreate)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+    TaskEnt copy = (TaskEnt)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if (!create || !copy) return @"?";
+    CFTypeRef task = create(NULL);
+    if (!task) return @"?";
+    CFErrorRef error = NULL;
+    CFTypeRef value = copy(task, (__bridge CFStringRef)key, &error);
+    CFRelease(task);
+    NSString *result = @"?";
+    if (!error && !value) result = @"NO";
+    else if (!error && CFGetTypeID(value) == CFBooleanGetTypeID())
+        result = CFBooleanGetValue((CFBooleanRef)value) ? @"yes" : @"NO";
+    if (value) CFRelease(value);
+    if (error) CFRelease(error);
+    return result;
+}
+
+static NSString *MSIncreasedMemoryLimit(void) {
+    return MSProcessEntitlement(@"com.apple.developer.kernel.increased-memory-limit");
+}
+
+static BOOL MSInsideLiveContainer(void) {
+    NSString *path = NSBundle.mainBundle.bundlePath;
+    return [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           NSClassFromString(@"LCSharedUtils") != nil;
+}
+
+/* Log what the signer granted, not what the IPA asked for, as well as
+   the signing account, installer hints and current memory headroom. */
 static void MSLogInstallInfo(void) {
-    typedef CFTypeRef (*TaskCreate)(CFAllocatorRef); typedef CFTypeRef (*TaskEnt)(CFTypeRef, CFStringRef, CFErrorRef *);
-    TaskCreate tc = (TaskCreate)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf"); TaskEnt te = (TaskEnt)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    NSString *(^ent)(NSString *) = ^NSString *(NSString *k) {
-        if (!tc || !te) return @"?";
-        CFTypeRef t = tc(NULL); if (!t) return @"?";
-        CFTypeRef v = te(t, (__bridge CFStringRef)k, NULL); CFRelease(t);
-        BOOL on = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v); if (v) CFRelease(v);
-        return on ? @"yes" : @"NO";
-    };
     NSString *acct = @"no profile (ad-hoc / TrollStore / jailbreak)";
     NSData *raw = [NSData dataWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"]];
     if (raw) {
@@ -2676,14 +2698,15 @@ static void MSLogInstallInfo(void) {
         NSDate *c = pl[@"CreationDate"], *e = pl[@"ExpirationDate"]; double days = c && e ? [e timeIntervalSinceDate:c] / 86400 : 0;
         acct = [NSString stringWithFormat:@"%@ account (profile valid %.0f days, expires %@)", days > 0 && days <= 8 ? @"FREE" : @"paid", days, e ?: @"?"];
     }
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?", *path = NSBundle.mainBundle.bundlePath;
-    BOOL lc = [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound || NSClassFromString(@"LCSharedUtils") != nil;
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?";
+    BOOL lc = MSInsideLiveContainer();
+    NSString *memoryLimit = MSIncreasedMemoryLimit();
     extern size_t os_proc_available_memory(void);
     MSLogf(@"install: increased memory limit %@, extended virtual addressing %@, %@, bundle %@%@%@, %.0f MB available to the app now",
-           ent(@"com.apple.developer.kernel.increased-memory-limit"), ent(@"com.apple.developer.kernel.extended-virtual-addressing"), acct, bid,
+           memoryLimit, MSProcessEntitlement(@"com.apple.developer.kernel.extended-virtual-addressing"), acct, bid,
            [bid componentsSeparatedByString:@"."].lastObject.length == 10 ? @" (SideStore/AltStore style)" : @"", lc ? @", inside LiveContainer" : @"",
            os_proc_available_memory() / 1048576.0);
-    if ([ent(@"com.apple.developer.kernel.increased-memory-limit") isEqual:@"NO"])
+    if ([memoryLimit isEqualToString:@"NO"])
         MSLogf(@"install: WARNING - no increased memory limit: iOS will end the game early (free Apple ID: enable it with GetMoreRam, then reinstall in SideStore)");
 }
 /* The engine sizes its memory use from hw.memsize: below 10 GB it runs a low-memory configuration (47 places check
@@ -7775,6 +7798,62 @@ extern char **environ;
     return YES;
 }
 @end
+/* Do not load the game's dylib just to show an installation error: its
+   memory-pool initializers can crash before dlopen returns. */
+@interface MSMemoryRequirementDelegate : UIResponder <UIApplicationDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+@implementation MSMemoryRequirementDelegate
+- (BOOL)msWaitForScene { return YES; }
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    UIWindowScene *scene = MSAppScene();
+    if (!scene) return YES;  /* MSSceneDelegate calls again on scene connection. */
+
+    UIViewController *controller = [UIViewController new];
+    controller.view.backgroundColor = UIColor.systemBackgroundColor;
+    UILabel *heading = [UILabel new];
+    heading.text = @"Increased Memory Limit is required";
+    heading.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
+    heading.adjustsFontForContentSizeCategory = YES;
+    heading.numberOfLines = 0;
+    heading.accessibilityTraits |= UIAccessibilityTraitHeader;
+
+    UILabel *details = [UILabel new];
+    details.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    details.adjustsFontForContentSizeCategory = YES;
+    details.numberOfLines = 0;
+    details.text = MSInsideLiveContainer()
+        ? @"Enable Increased Memory Limit for LiveContainer's App ID, not CyPort's. Refresh LiveContainer with your signing tool, then reopen CyPort. You do not need to delete your game data."
+        : @"Enable Increased Memory Limit for CyPort's App ID and refresh it with your signing tool, then reopen CyPort. You do not need to delete your game data.";
+
+    UIScrollView *scroll = [UIScrollView new];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[heading, details]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 16;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [controller.view addSubview:scroll];
+    [scroll addSubview:stack];
+    UILayoutGuide *safe = controller.view.safeAreaLayoutGuide;
+    UILayoutGuide *content = scroll.contentLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
+        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:24],
+        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]
+    ]];
+
+    self.window = [[UIWindow alloc] initWithWindowScene:scene];
+    self.window.rootViewController = controller;
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
 __attribute__((visibility("default"))) int MacShimMain(int argc, char **argv) {
     NSString *games = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Games"];
     NSMutableArray<NSDictionary *> *vers = [NSMutableArray array];
@@ -7788,6 +7867,14 @@ __attribute__((visibility("default"))) int MacShimMain(int argc, char **argv) {
         MSLogf(@"starter: no game versions in %@ - showing the setup screen (get the game from Steam)", games);
         @autoreleasepool { UIApplicationMain(argc, argv, nil, NSStringFromClass([MSInstallerDelegate class])); }
         exit(0);
+    }
+    /* Keep the game-free installer's startup path available. Only block a
+       known missing entitlement; an unavailable probe isn't a denial. */
+    if ([MSIncreasedMemoryLimit() isEqualToString:@"NO"]) {
+        MSLogf(@"starter: not loading the game without Increased Memory Limit");
+        @autoreleasepool {
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass([MSMemoryRequirementDelegate class]));
+        }
     }
     [vers sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {      /* newest first */
         return [b[@"plist"][@"number"] compare:a[@"plist"][@"number"] ?: @0];
