@@ -4,7 +4,7 @@
 <p align="center"><b>Run your own copy of Cyberpunk 2077 for Mac natively on iPhone and iPad.</b><br>
 No emulation, no streaming: the Apple Silicon Mac build runs directly on iOS / iPadOS.</p>
 
-> **CyPort contains no game files.** You need your own legally bought copy of *Cyberpunk 2077* for Mac (GOG, version 2.3.1).
+> **CyPort contains no game files.** You need your own legally bought copy of *Cyberpunk 2077* for Mac (GOG 2.3.1, 2.5 or 2.51).
 > The app is built on your Mac from that copy. CyPort is an independent fan project and is **not affiliated with or endorsed by
 > CD PROJEKT RED**. *Cyberpunk 2077* is a trademark of CD PROJEKT S.A.
 
@@ -23,7 +23,8 @@ The upstream mod manager supports compatible archive and script mods. Framework 
 
 | | |
 |---|---|
-| Cyberpunk **2.3.1 and 2.5** (GOG Mac; Steam Mac data works too) – one app, it picks the version that fits your game files | ✅ new |
+| Cyberpunk **2.3.1, 2.5 and 2.51** (GOG Mac; Steam Mac data works too) – one app, it picks the version that fits your game files | ✅ 2.51 new in 1.7 |
+| Update your game to a newer version from the start screen (only the changed files are downloaded) | ✅ new |
 | Boots, main menu, user agreement, settings | ✅ works |
 | Gameplay (loading saves, driving, combat) | ✅ works |
 | On-screen controls (virtual gamepad + touch-as-mouse in menus) | ✅ works, now with a layout editor (✎) |
@@ -64,7 +65,8 @@ M-series iPads have more RAM and better cooling and should run it as well or bet
 
 ### To build it
 - A **Mac** with **Xcode 16 or newer** (Xcode 27 tested) and Python 3.
-- **Cyberpunk 2077 for Mac from GOG, version 2.3.1**, downloaded on that Mac (the `Cyberpunk 2077` folder with `Cyberpunk2077.app`, `archive`, `engine`, `r6`).
+- **Cyberpunk 2077 for Mac from GOG, version 2.3.1, 2.5 or 2.51**, downloaded on that Mac (the `Cyberpunk 2077` folder with `Cyberpunk2077.app`, `archive`, `engine`, `r6`).
+
   - **Or let the build download it from Steam:** `STEAM_USER=<your Steam account> ./build.sh` signs in to Steam (password +
     Steam Guard) and downloads the arm64 Mac `Cyberpunk2077.app` from the account that owns the game – see
     [Download the game from Steam](#download-the-game-from-steam).
@@ -221,7 +223,14 @@ while loading. If it is killed with no crash log, the memory limit is still the 
   (EasySMX, 8BitDo, generic "HID" / MFi) are shown to the game as an Xbox controller, since it only knows those three kinds.
   A controller that is already connected when the game starts works right away, and a Bluetooth pad that drops out for a
   second doesn't bring the on-screen pad back.
-- **Keyboard / mouse / trackpad** (iPad, or iPhone with a USB-C/Bluetooth keyboard): work as on a Mac.
+- **Keyboard / mouse / trackpad** (USB-C or Bluetooth): work as on a Mac – camera, menu cursor, left / middle / right click,
+  wheel (one weapon step per notch). *Mouse speed* on the start screen sets the mouse alone; the game's own mouse sensitivity
+  applies on top. A mouse hides the touch controls once it's moved. ISO (European) and Japanese keyboard keys work; Cmd+Q
+  doesn't quit the game. Keys and buttons held when you leave the app (notification, Control Centre) are let go.
+  - **iPhone:** iOS only passes a mouse to apps while **AssistiveTouch** is on (Settings › Accessibility › Touch ›
+    AssistiveTouch) – CyPort shows a hint if it's off. To keep AssistiveTouch's own pointer out of the way, set its
+    *Pointer Style › Auto-Hide*. Motion arrives in bursts through AssistiveTouch; CyPort smooths it just enough.
+  - **iPad:** play full screen (not in Stage Manager / Split View) so the game can capture the pointer.
 - Game Mode turns on automatically (lower controller latency, priority CPU/GPU).
 - Going to the Home Screen freezes the game (no sound, no CPU use); opening the app again continues, if iOS kept it in memory.
 
@@ -245,6 +254,10 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `LookMode` = `mouse` | swipe-look as mouse motion instead of right stick |
 | `TouchControls` = NO / `VirtualController` = NO | no on-screen controls / keyboard-only pad |
 | `ShowStatus` = NO | no loading / FPS overlay at all |
+| `MouseSpeed` (number, default 1) | multiplies the start screen's *Mouse speed* |
+| `MouseSmoothMs` (number) | fixed mouse smoothing in ms (0 = off); by default it follows how often the mouse reports |
+| `ScrollNotch` (default 1) / `ScrollNotchPoints` (default 25) | scrolling per game step for a mouse wheel / an iPad trackpad |
+| `CmdQ` = YES | Cmd+Q quits the game, as on a Mac |
 | `YieldBackoff` = NO, `BackgroundFreeze` = NO, `RestartPopup` = NO | turn individual fixes off |
 | `TVOut` = NO / `TVShape` = NO | keep the game on the phone with a TV connected / keep the phone's shape on the TV |
 | `RealtimeThreads` = YES | keep the Mac's real-time scheduling for engine threads (CyPort runs them as normal threads at the same priority) |
@@ -252,6 +265,11 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `CoolMode` = NO | keep all of the engine's job workers on the performance cores (by default 3 of the 5 run on the efficiency cores) |
 | `CoolFastWorkers` (number, default 2) | how many job workers stay on the performance cores in cool mode |
 | `StreamingTweaks` = NO | the engine's own open-world streaming limits (12 ms / 300 nodes per frame) instead of CyPort's `user.ini` |
+| `GraphicsTrim` = 0 / 1 / 2 | "Extra performance" on the start screen: 1 (Lighter) turns off volumetric fog, ambient occlusion and the sharpening pass; 2 (Potato) also clouds, distant GI, reflections, bloom, blur, film effects, distant and contact shadows (written to `user.ini`) |
+| `ParkedCars` (0–1) | "Fewer parked cars" on the start screen: share of parking spots with a car (switch = 0.3, game 0.8) |
+| `MipBias` (number) | "Lighter textures" on the start screen: texture mip bias (switch = 0, sharpness that fits the screen) |
+| `ShaderCache` = NO / `ShaderCacheMax` (default 4000) | CyPort's own shader cache (kept across reinstalls) off / most pipelines added per run |
+| `SaveDiagnostics` = YES | log every save file call (`save fs:` / `save dir:` lines) |
 | `StreamingMsPerFrame` (default 6), `StreamingNodesPerFrame` (default 200) | CyPort's streaming limits |
 | `FrameRate` = 30 / 40 / 60 | CyPort holds this frame rate itself (with even frame pacing) instead of the game's setting |
 | `SmoothPacing` = YES / NO, `LowLatency` = YES / NO | override the start screen's switches |
@@ -289,7 +307,7 @@ Mod support was built by **Lucas Prado ([@LucasPrado97](https://github.com/Lucas
 **For players, in short:** download a mod from Nexus on the phone, tap **Mods → Import mod…**, pick the file, tap **Play**.
 No Mac and no signing are needed for mods.
 
-**What works (GOG 2.3.1, GOG 2.5 and Steam 2.5.0 game files):**
+**What works (GOG 2.3.1, GOG 2.5 / 2.51 and Steam 2.5.0 game files):**
 - `.archive` mods: outfits, textures, cars, weapon skins, replacers
 - `.reds` script mods without framework requirements, compiled on the phone in about a second (a script that doesn't
   compile is undone, and the game keeps its scripts)

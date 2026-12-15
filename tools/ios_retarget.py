@@ -35,7 +35,10 @@ REROUTE = {"__NSGetExecutablePath", "_sysctlbyname", "_mmap", "_munmap", "_madvi
            # (and the rest of the game's macOS 26 paths) stayed off; the shim answers with the iOS version (26 = 26)
            "__availability_version_check",
            # case-insensitive retry for game paths (the Mac build assumes a case-insensitive file system)
-           "_opendir", "_realpath$DARWIN_EXTSN", "_stat", "_access", "_fopen", "_open", "_rename", "_mkdir",
+           "_opendir", "_realpath$DARWIN_EXTSN", "_stat", "_access", "_fopen", "_open",
+           # Save Test v2: observe directory enumeration and the game-visible home.
+           "_readdir", "_closedir", "_lstat", "_fstat", "_mkdir", "_rmdir", "_unlink", "_rename", "_readlink",
+           "_getenv", "_getpwuid_r",
            # retry + log failed or short reads (game data on an external SSD; the engine treats a short read as fatal)
            "_read", "_close", "_lseek",
            # audio graph: logged by the shim (render sizes) and switchable off (NoAudio) while hunting a memory corruption

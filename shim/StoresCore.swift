@@ -31,7 +31,7 @@ struct StoreError: LocalizedError {
 // MARK: - the game
 
 enum Game {
-    static let steamApp: UInt32 = 1091500
+    static let steamApp: UInt32 = 1091500, steamPhantomLiberty: UInt32 = 2138330
     static let gogProduct = "1423049311", gogPhantomLiberty = "1256837418"
     static let epicTitle = "cyberpunk 2077"
     /// the version the app's executable is (the Info.plist build.sh wrote from the game's own)
@@ -339,13 +339,10 @@ final class Downloader: @unchecked Sendable {
     /// doesn't like that many), the game program 10 MB/s with the same settings (macshim.log, 2026-11-15)
     /// Until v1.4-steam.11 "requests at once" also counted chunks that had arrived and were only waiting for their turn
     /// to be written, so one slow chunk (Fastly: 6-17 s) stopped new requests and only ~6 were really on the network.
-    /// Now it counts requests on the network only, and a chunk the writer waits on too long is asked for again from
-    /// another server (whichever answers first wins).
+    /// Now it counts requests on the network only.
     var parallel = 24
     let minParallel = 8, maxParallel = 64
     var aheadLimit = 256 << 20
-    /// the writer waits on a chunk this long (from when it was requested) before asking another server for it too
-    let hedgeAfter = 4.0
     private let journalURL: URL
     private var journal: [String: Int64] = [:]           // path -> bytes known good (complete files: their size)
     private let lock = NSLock()
@@ -370,6 +367,7 @@ final class Downloader: @unchecked Sendable {
     private func onDisk(_ p: String) -> Int64 { (try? FileManager.default.attributesOfItem(atPath: dest.appendingPathComponent(p).path)[.size] as? NSNumber)?.int64Value ?? 0 }
 
     func run(progress: @escaping (Progress) -> Void) async throws {
+        try Task.checkCancellation()
         let fm = FileManager.default
         try fm.createDirectory(at: dest, withIntermediateDirectories: true)
         let total = plan.totalBytes
@@ -388,6 +386,7 @@ final class Downloader: @unchecked Sendable {
         var uses = [Int](repeating: 0, count: plan.chunkCount)
         for s in starts { for p in plan.files[s.file].parts[s.part...] { uses[p.chunk] += 1 } }
         var cache: [Int: Data] = [:], inflight: [Int: Task<Data, Error>] = [:]
+        defer { for task in inflight.values { task.cancel() } }
         let fetch = plan.fetch
         // the queue of parts still to write, in order
         var queue: [(file: Int, part: Int)] = []
@@ -395,9 +394,8 @@ final class Downloader: @unchecked Sendable {
         var ahead = 0                                       // next queue index to start fetching
         var aheadBytes = 0                                  // bytes of the parts in queue[qi..<ahead]
         let onNet = Gauge()                                 // requests on the network now (not ones that arrived)
-        var started: [Int: Double] = [:]
         func start(_ c: Int) -> Task<Data, Error> {
-            onNet.add(1); started[c] = CFAbsoluteTimeGetCurrent()
+            onNet.add(1)
             return Task { defer { onNet.add(-1) }; return try await fetch(c) }
         }
         func pump() {
@@ -408,7 +406,6 @@ final class Downloader: @unchecked Sendable {
                 inflight[c] = start(c)
             }
         }
-        var hedged = 0, hedgeWon = 0
         var lastSave = Date()
         setLive(done, nil)
         // the screen: 4 updates a second; speed = network bytes over the last 3 s, time left from that speed
@@ -441,8 +438,8 @@ final class Downloader: @unchecked Sendable {
             if lastRate > 0 && rate < lastRate * 1.05 { dir = -dir }
             let was = parallel
             parallel = min(maxParallel, max(minParallel, parallel + dir * 8))
-            storeLog(String(format: "download: %.2f MB/s from the network with %d requests at once -> %d (%d slow chunks asked again, %d of them came first)",
-                            rate / 1e6, was, parallel, hedged, hedgeWon))
+            storeLog(String(format: "download: %.2f MB/s from the network with %d requests at once -> %d",
+                            rate / 1e6, was, parallel))
             lastRate = rate; tuneAt = now; tuneNet = net
         }
         // files that already finished (or are empty) still need to exist
@@ -469,28 +466,28 @@ final class Downloader: @unchecked Sendable {
             let data: Data
             if let d = cache[part.chunk] { data = d }
             else {
-                let c = part.chunk
-                let t = inflight[c] ?? start(c)
-                inflight[c] = nil
                 let w0 = CFAbsoluteTimeGetCurrent()
-                let wait = max(0.05, hedgeAfter - (w0 - (started[c] ?? w0)))
-                switch await Self.first(t, within: wait) {
-                case .some(.success(let d)): data = d
-                case .some(.failure(let e)): throw e
-                case .none:                                 // still not here: another server too, the first answer wins
-                    hedged += 1
-                    let t2 = start(c)
-                    let (d, second) = try await Self.race(t, t2)
-                    if second { hedgeWon += 1 }
-                    data = d
+                let t = inflight[part.chunk] ?? start(part.chunk)
+                inflight[part.chunk] = nil
+                let prefetched = Array(inflight.values)
+                do {
+                    data = try await withTaskCancellationHandler {
+                        try await t.value
+                    } onCancel: {
+                        t.cancel()
+                        for task in prefetched { task.cancel() }
+                    }
+                } catch {
+                    try Task.checkCancellation() // URLSession may surface URLError.cancelled instead
+                    throw error
                 }
-                started[c] = nil
                 waited += CFAbsoluteTimeGetCurrent() - w0
             }
+            try Task.checkCancellation()
             uses[part.chunk] -= 1
             if uses[part.chunk] > 0 { cache[part.chunk] = data } else { cache[part.chunk] = nil }
             guard part.offset + part.length <= data.count else { throw StoreError("a downloaded chunk is shorter than the manifest says") }
-            do { try current!.write(contentsOf: data.subdata(in: part.offset..<(part.offset + part.length))) }
+            do { try autoreleasepool { try current!.write(contentsOf: data.subdata(in: part.offset..<(part.offset + part.length))) } }   // freed per chunk (see matches)
             catch { throw StoreError("Writing \(f.path) failed: \(error.localizedDescription). Is the storage full?") }
             done += Int64(part.length)
             if qi < ahead { aheadBytes -= part.length }
@@ -510,6 +507,7 @@ final class Downloader: @unchecked Sendable {
             // keep the decoded-chunk cache bounded (Epic chunks can be shared between far-apart files)
             if cache.count > 256 { for k in cache.keys.prefix(cache.count - 192) { cache[k] = nil } }
         }
+        try Task.checkCancellation()
         try? fm.removeItem(at: journalURL)
         for t in inflight.values { t.cancel() }
         ticker.cancel()
@@ -518,29 +516,6 @@ final class Downloader: @unchecked Sendable {
     }
 }
 
-extension Downloader {
-    /// the task's result if it finishes within `seconds`, nil if not (the task keeps going)
-    static func first(_ t: Task<Data, Error>, within seconds: Double) async -> Result<Data, Error>? {
-        await withTaskGroup(of: Result<Data, Error>?.self) { g in
-            g.addTask { do { return .success(try await t.value) } catch { return .failure(error) } }
-            g.addTask { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)); return nil }
-            let r = await g.next()!
-            g.cancelAll()
-            return r
-        }
-    }
-    /// the first of two requests for the same chunk to succeed (the other is cancelled); fails only if both fail.
-    /// `second`: the later request won
-    static func race(_ a: Task<Data, Error>, _ b: Task<Data, Error>) async throws -> (Data, second: Bool) {
-        try await withThrowingTaskGroup(of: (Data, Bool)?.self) { g in
-            g.addTask { (try? await a.value).map { ($0, false) } }
-            g.addTask { (try? await b.value).map { ($0, true) } }
-            for try await r in g { if let r { g.cancelAll(); (r.1 ? a : b).cancel(); return r } }
-            _ = try await a.value                       // both failed: throw the first one's error
-            throw StoreError("chunk failed")
-        }
-    }
-}
 
 final class Gauge: @unchecked Sendable {
     private var n = 0; private let l = NSLock()
@@ -949,13 +924,13 @@ final class SteamStore: @unchecked Sendable {
         return out as Data
     }
 
-    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32? }
+    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32?; var app: UInt32 = Game.steamApp }
 
     /// the app's Mac depots (base game, owned DLC, English) from Steam's app info
     func macDepots(app: UInt32 = Game.steamApp) async throws -> (depots: [Depot], buildID: String) {
         let info = try await appInfo(app)
         guard let depots = info["depots"] else { throw StoreError("Steam app info has no depots") }
-        return try macDepots(depots)
+        return try macDepots(depots, app: app)
     }
 
     /// where Steam Cloud keeps Cyberpunk's saves, from the app info (ufs > savefiles: root + path), e.g.
@@ -994,7 +969,7 @@ final class SteamStore: @unchecked Sendable {
         return root["appinfo"] ?? root.children.first?.1 ?? root
     }
 
-    private func macDepots(_ depots: KV) throws -> (depots: [Depot], buildID: String) {
+    private func macDepots(_ depots: KV, app: UInt32) throws -> (depots: [Depot], buildID: String) {
         let build = depots["branches"]?["public"]?["buildid"]?.string ?? "?"
         var out: [Depot] = []
         for (k, d) in depots.children {
@@ -1011,9 +986,9 @@ final class SteamStore: @unchecked Sendable {
             guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
             let pub = d["manifests"]?["public"]
             guard let gs = pub?["gid"]?.string ?? pub?.string, let gid = UInt64(gs) else { continue }
-            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }))
+            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }, app: app))
         }
-        storeLog("steam: Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), build \(build)")
+        storeLog("steam: app \(app) Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), build \(build)")
         guard !out.isEmpty else { throw StoreError("Steam lists no Mac download for Cyberpunk 2077.") }
         return (out, build)
     }
@@ -1044,7 +1019,17 @@ final class SteamStore: @unchecked Sendable {
     /// the whole download: every owned Mac depot's files, chunk by chunk (`scope`: the app takes only the data
     /// folders, the Mac download tool also the arm64 program, Cyberpunk2077.app)
     func plan(scope: GameFiles.Scope = .data, progress: @escaping (String) -> Void) async throws -> DLPlan {
-        let (depots, build) = try await macDepots()
+        let (base, build) = try await macDepots()
+        var depots = base
+        // Phantom Liberty's Mac files are depots of the DLC's own app (2138330), not of the game's: without asking for it
+        // the download had only the base game (issue #33). Not owned / not listed: base game only, as before.
+        do {
+            let (dlc, _) = try await macDepots(app: Game.steamPhantomLiberty)
+            let have = Set(depots.map(\.id)); depots += dlc.filter { !have.contains($0.id) }
+        } catch {
+            try Task.checkCancellation()
+            storeLog("steam: Phantom Liberty depots not listed (\(error.localizedDescription)) - base game only")
+        }
         let servers = try await servers()
         storeLog("steam: \(servers.count) download servers")
         struct ChunkRef { let depot: UInt32; let sha: Data; let crc: UInt32; let size: Int; let csize: Int }
@@ -1053,13 +1038,13 @@ final class SteamStore: @unchecked Sendable {
         var ownedAny = false
         for d in depots {
             progress("Reading Steam depot \(d.id)…")
-            var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(Game.steamApp))
+            var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(d.app))
             let kr = try PBMessage(try await cm.call(.clientGetDepotDecryptionKey, kb).body)
             guard (kr.i32(1) ?? 2) == 1, let key = kr.data(3), key.count == 32 else {
                 storeLog("steam: depot \(d.id) not available to this account (result \(kr.i32(1) ?? 2))"); continue
             }
             keys[d.id] = key; if d.dlc == nil { ownedAny = true }
-            var cb = PBWriter(); cb.u(1, UInt64(Game.steamApp)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
+            var cb = PBWriter(); cb.u(1, UInt64(d.app)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
             let code = try await cm.service("ContentServerDirectory.GetManifestRequestCode#1", cb, authed: true).u(1) ?? 0
             var manifest: Data?
             var last: Error = StoreError("no server")
@@ -1683,11 +1668,26 @@ enum GameData {
     private static func mtime(_ u: URL) -> Int { Int(((try? FileManager.default.attributesOfItem(atPath: u.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? 0) }
     private static func exists(_ root: URL, _ p: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(p).path) }
 
+    /// GOG's description of Phantom Liberty for the store layer (its archives, tweak database and GOG product). The game
+    /// programs in CyPort are GOG's and read only r6/publishing/mac/gog/; a Steam or App Store copy has its own store's
+    /// folder instead, so the game never learned the DLC exists (issue #33) and the start screen always showed one file
+    /// to update that no store but GOG can deliver. Written next to the game when it's missing.
+    static let gogAddonDescriptions = "r6/publishing/mac/gog/additional-content/addonDescriptions.xml"
+    private static let gogAddonDescriptionsData = Data(base64Encoded: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4NCjxwcm9kdWN0IGlkPSJFUDEiPg0KCTxhcmNoaXZlUHJlZml4PmVwMV88L2FyY2hpdmVQcmVmaXg+DQoJPGRsY1Jvb3RQYXRoPmVwMVxcPC9kbGNSb290UGF0aD4NCgk8dHdlYWtEQk5hbWU+dHdlYWtkYl9lcDE8L3R3ZWFrREJOYW1lPg0KCTxhcmNoaXZlQ2F0ZWdvcnk+MjwvYXJjaGl2ZUNhdGVnb3J5Pg0KCTx2ZW5kb3JCaW5kaW5ncz4NCgkJPGJpbmRpbmcgc3RvcmVmcm9udD0iZ29nIiBhcHBsaWNhdGlvbl9pZD0iMDQ0MjcwNTQ1MDAxN0E1MTUyNkMiIG9mZmVyX2RldGFpbHM9IjVEMDQzMTEyMUIwODYyNEExNDIzM0M2QjBGMUUzMTQ5NTU1OTU1NDgxNTMwM0Q1MTdDMUEwRTI1MzAyNzI0MUUzRDFFMkI0MjAwMDA0NjMyM0Q1ODUzMjUxMjBEMTQxNjVEMjQwMDA0NDY0MzRBIiByZWxlYXNlX2RhdGU9IjkxMTIwMTM0OTkyOTAwOTE1MjAiIGlzX2xvY2FsX3RpbWU9ImZhbHNlIi8+DQoJPC92ZW5kb3JCaW5kaW5ncz4NCjwvcHJvZHVjdD4NCjxwcm9kdWN0IGlkPSJRVUFEUkEiPg0KCTx2ZW5kb3JCaW5kaW5ncz4NCgkJPGJpbmRpbmcgc3RvcmVmcm9udD0iZ29nIiBhcHBsaWNhdGlvbl9pZD0iMDQ0NDcwNUI1ODA1NzQ1RDUyNjUiLz4NCgk8L3ZlbmRvckJpbmRpbmdzPg0KPC9wcm9kdWN0Pg0KDQo=")!
+    static func addStoreFiles(_ root: URL) {
+        let u = root.appendingPathComponent(gogAddonDescriptions)
+        guard exists(root, "archive"), !FileManager.default.fileExists(atPath: u.path) else { return }
+        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if (try? gogAddonDescriptionsData.write(to: u, options: .atomic)) != nil { storeLog("game data: added GOG's Phantom Liberty description (\(gogAddonDescriptions))") }
+    }
+
     /// the files this folder should have: the base game, the voice languages it has, Phantom Liberty if it's there
     static func wanted(_ root: URL) -> [String: Entry] {
         guard let e = expected else { return [:] }
+        addStoreFiles(root)
         let ep1 = e.files.keys.contains { $0.hasPrefix("archive/Mac/ep1/") } && exists(root, "archive/Mac/ep1")
         return e.files.filter { p, f in
+            if p.hasPrefix("r6/publishing/") { return exists(root, p) }     // store-specific: added above, or the folder is read-only
             if f.group == "base" { return true }
             if f.group == "ep1" { return ep1 }
             return exists(root, p) && (!f.group.hasPrefix("ep1:") || ep1)          // a voice language that's installed
@@ -1738,9 +1738,15 @@ enum GameData {
     static func matches(_ root: URL, _ p: String, checks: [DLCheck]) -> Bool {
         guard !checks.isEmpty, let h = try? FileHandle(forReadingFrom: fileURL(root, p)) else { return false }
         defer { try? h.close() }
+        // each chunk in its own autorelease pool: FileHandle's reads are autoreleased, and on a task thread nothing
+        // drains them until the whole file is done - a 4 GB archive (3 checked at once) got the app killed by iOS
+        // for memory during "Checking the game files" (log 1209-upd: 1 -> 4.9 GB, then gone)
         for c in checks.sorted(by: { $0.offset < $1.offset }) {
-            guard (try? h.seek(toOffset: UInt64(c.offset))) != nil, let d = try? h.read(upToCount: c.size), d.count == c.size,
-                  (c.sha1 ? Hash.sha1(d) : Hash.md5(d)).hex == c.hash.lowercased() else { return false }
+            let ok: Bool = autoreleasepool {
+                guard (try? h.seek(toOffset: UInt64(c.offset))) != nil, let d = try? h.read(upToCount: c.size), d.count == c.size else { return false }
+                return (c.sha1 ? Hash.sha1(d) : Hash.md5(d)).hex == c.hash.lowercased()
+            }
+            if !ok { return false }
         }
         return true
     }
@@ -1772,17 +1778,29 @@ enum GameData {
 
     /// full check before an update: every file the store offers that this folder wants, content included (files
     /// checked before are skipped). Returns the paths that need downloading.
-    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async -> Set<String> {
+    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async throws -> Set<String> {
         let w = wanted(root); var cache = loadCache(root)
         let byPath = Dictionary(offered.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        var need = Set<String>(), toHash: [(String, [DLCheck])] = []
-        for p in w.keys {
-            guard let f = byPath[p] else { continue }                       // not offered (a language this store left out)
+        var need = Set<String>(), unavailable = Set<String>(), toHash: [(String, [DLCheck])] = []
+        for (p, entry) in w {
+            let f = byPath[p]
+            // A missing optional voice pack may be normal. Base files and the files of an installed
+            // expansion must either already match the selected build or be available to repair.
+            if f == nil && entry.group != "base" && entry.group != "ep1" { continue }
+            // Small config files can be store-specific (r6/publishing/mac/gog/ is GOG's alone): only the archives and
+            // the version files are required from every store.
+            if f == nil && !p.hasPrefix("archive/") && !versionFiles.contains(p) { continue }
             let st = stamp(root, p)
-            if size(fileURL(root, p)) != f.size { need.insert(p) }
-            else if cache[p] != st { toHash.append((p, f.checks.isEmpty ? checks(w[p]!) : f.checks)) }
+            if f == nil && cache[p] == st { continue } // previously verified for this build, possibly from another store
+            let expectedSize = f?.size ?? entry.size
+            if size(fileURL(root, p)) != expectedSize {
+                if f != nil { need.insert(p) } else { unavailable.insert(p) }
+            } else if expectedSize != 0 && cache[p] != st {
+                let storeChecks = f?.checks ?? []
+                toHash.append((p, storeChecks.isEmpty ? checks(entry) : storeChecks))
+            }
         }
-        let total = toHash.reduce(Int64(0)) { $0 + (byPath[$1.0]?.size ?? 0) }
+        let total = toHash.reduce(Int64(0)) { $0 + (byPath[$1.0]?.size ?? w[$1.0]?.size ?? 0) }
         if total > 0 { progress("Checking the game files on your phone (\(total / 1_000_000_000) GB)…") }
         let results = await withTaskGroup(of: (String, Bool).self) { g -> [(String, Bool)] in
             var out: [(String, Bool)] = [], it = toHash.makeIterator(), running = 0
@@ -1791,8 +1809,17 @@ enum GameData {
             for await r in g { out.append(r); progress("Checking the game files on your phone (\(out.count) of \(toHash.count))…"); _ = add() }
             return out
         }
-        for (p, ok) in results { if ok { cache[p] = stamp(root, p) } else { need.insert(p); cache[p] = nil } }
+        for (p, ok) in results {
+            if ok { cache[p] = stamp(root, p) }
+            else {
+                cache[p] = nil
+                if byPath[p] != nil { need.insert(p) } else { unavailable.insert(p) }
+            }
+        }
         saveCache(root, cache)
+        if let example = unavailable.min() {
+            throw StoreError("This store cannot supply \(unavailable.count) required game file(s) for this update (for example, \(example)). Try the store that supplied this game copy.")
+        }
         return need
     }
 
@@ -1820,11 +1847,8 @@ enum GameData {
     static func updatePlan(_ p: DLPlan, root: URL, progress: @escaping (String) -> Void) async throws -> DLPlan {
         guard expected != nil else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
         try checkVersion(p)
-        let offered = Dictionary(p.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        let need = await needed(root, offered: p.files, progress: progress)
+        let need = try await needed(root, offered: p.files, progress: progress)
         var q = p; q.files = p.files.filter { need.contains($0.path) }
-        let missing = need.filter { offered[$0] == nil }
-        if !missing.isEmpty { storeLog("update: \(missing.count) needed files not offered by this store (e.g. \(missing.first!))") }
         return q
     }
 }

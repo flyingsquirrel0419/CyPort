@@ -21,7 +21,11 @@ enum MachORetarget {
     static let dylibCmds: Set<UInt32> = [LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD]
     static let reroute: Set<String> = [
         "__NSGetExecutablePath", "_sysctlbyname", "_mmap", "_munmap", "_madvise", "_mprotect",
-        "_opendir", "_realpath$DARWIN_EXTSN", "_stat", "_access", "_fopen", "_open", "_rename", "_mkdir",
+        "__availability_version_check",
+        "_opendir", "_realpath$DARWIN_EXTSN", "_stat", "_access", "_fopen", "_open",
+        // Match tools/ios_retarget.py: save diagnostics and the game-visible home.
+        "_readdir", "_closedir", "_lstat", "_fstat", "_mkdir", "_rmdir", "_unlink", "_rename", "_readlink",
+        "_getenv", "_getpwuid_r",
         "_read", "_close", "_lseek", "_AUGraphStart", "_AUGraphSetNodeInputCallback", "_sysconf", "_sysctl", "_dlopen",
         "_BinkOpenWithOptions", "_BinkStartAsyncThread", "_BinkDoFrameAsyncMulti", "_BinkDoFrameAsyncWait",
         "_BinkRegisterFrameBuffers", "_BinkGetFrameBuffersInfo", "_pthread_set_qos_class_self_np",
