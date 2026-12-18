@@ -6,6 +6,7 @@
 // The two questions (Restore defaults, game data doesn't match) are drawn by this screen itself, so A / B / Y answer them.
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import GameController
 
 // cyberYellow, cyberRed, CyBackground: CyStyle.swift
@@ -72,8 +73,8 @@ final class MSPadPoller {
 
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
-    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, phoneRumble, vibration, triggers, kbm
-    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, restore, cloudStore, cloudAction, signOut, importSaves
+    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, fewerCars, lighterTextures, phoneRumble, vibration, triggers, kbm
+    case touchStyle, rightStick, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
 
@@ -127,10 +128,9 @@ private final class LauncherModel: ObservableObject {
         case .failure(let e): importStatus = e.localizedDescription
         case .success(let urls):
             do {
-                let n = try GameCloud.importSaves(from: urls)
-                importStatus = n == 0 ? "No saves found there. Pick a save folder (like ManualSave-3) or the folder that holds them."
-                                      : "Imported \(n) save\(n == 1 ? "" : "s"). Load them from Load Game in the game."
-                if n > 0, cloudOn { sync() }
+                let r = try GameCloud.importSaves(from: urls)
+                importStatus = r.message
+                if r.imported > 0, cloudOn { sync() }
             } catch {
                 importStatus = "Import failed: \(error.localizedDescription)"
                 GameCloud.log("import saves failed: \(error.localizedDescription)")
@@ -159,6 +159,17 @@ private final class LauncherModel: ObservableObject {
         }
     }
     var dataNeedsUpdate: Bool { switch dataStatus { case .update, .windows, .missing: return true; default: return false } }
+    /// a newer game version inside this app than the game data (Games/2.51 next to Games/2.5, data still 2.5): offered
+    /// as "Update to Cyberpunk 2.51" - the Update screen then brings the data to it from the store the player signs in to
+    var newerInApp: GameData.Version? {
+        guard let r = GameData.running else { return nil }
+        return GameData.versions.first { $0.number > r.number }                // versions are sorted newest first
+    }
+    /// opens the Update screen; with a version, set to bring the game data to that one
+    func openUpdate(to v: GameData.Version? = nil) {
+        if let v { GameData.select(v) }
+        updating = true
+    }
     let onPlay: (Int, Int) -> Void
 
     /// the PLAY button (and the controller's Menu button)
@@ -170,6 +181,7 @@ private final class LauncherModel: ObservableObject {
     func start(haptic: Bool) {
         starting = true
         stopPad()                                              // from here on the controller is the game's
+        GameCloud.auditLocalSaves()                            // "save audit:" lines: what the Load Game list should show
         GameCloud.startWatching()
         ModStore.notePlay(gameRoot: MSSwiftLauncher.gameRoot)  // for the Mods screen's "since the last Play"
         if haptic { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
@@ -187,11 +199,13 @@ private final class LauncherModel: ObservableObject {
     private let pad = MSPadPoller()
 
     var rows: [LFocus] {
-        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .phoneRumble,
-                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .restore, .cloudStore, .cloudAction]
+        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
+                           .vibration, .triggers, .kbm, .touchStyle, .rightStick, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
-        return r + [.importSaves, .play, .update]
+        return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
     }
+    /// running inside LiveContainer (shim/SavePathPolicy.h): only then the "short save path" switch is shown
+    static let inLiveContainer = MSSavePathPreview(0) != 0
     func startPad() {
         guard !starting else { return }
         // the Mods screen and the update screen read the controller themselves; the Files picker is the system's
@@ -242,7 +256,7 @@ private final class LauncherModel: ObservableObject {
         let d = k == .left ? -1 : 1
         switch f {
         case .play: if k == .a { play() }
-        case .update: if k == .a, gameRoot != nil { updating = true }
+        case .update: if k == .a, gameRoot != nil { openUpdate(to: dataNeedsUpdate ? nil : newerInApp) }
         case .mods: if k == .a, gameRoot != nil { showMods = true }
         case .resolution:
             let n = resolutions.count
@@ -271,6 +285,8 @@ private struct LauncherView: View {
     @ObservedObject var model: LauncherModel
     /// swipe-to-look speed, read by the shim when the game starts (MSLookSensitivity)
     @AppStorage("CyPortLookSensitivity") private var lookSensitivity = 1.5
+    /// hardware mouse speed (camera and menu cursor), read by the shim when the game starts (MSMouseSpeed)
+    @AppStorage("CyPortMouseSpeed") private var mouseSpeed = 1.0
     /// read by the shim when the game starts (MSLowLatencyOn): 2 drawables + input read once the render thread is ready
     @AppStorage("CyPortLowLatency") private var lowLatency = false
     /* read by the shim at PLAY (g_offMain): the game on its own thread, the main thread free for touches and controllers */
@@ -282,8 +298,11 @@ private struct LauncherView: View {
     @AppStorage("CyPortAdaptiveTriggers") private var adaptiveTriggers = true
     /// read by the shim (MSPadOnly): with a controller connected the game gets no touch, mouse or keyboard input
     @AppStorage("CyPortKBMWithController") private var kbmWithController = false
-    /// read by the shim (MSLookMode): 2 = floating right stick (like DK Bananza / Mario Kart World), 1 = swipe
-    @AppStorage("CyPortLookMode") private var lookMode = 2
+    /// read by the shim (MSTouchClassic): 0 = Cyberpunk look (HUD icons, layouts that switch on foot / gun / car), 1 = Classic
+    /// (the round labelled buttons and the one layout of CyPort 1.7)
+    @AppStorage("CyPortTouchStyle") private var touchStyle = 0
+    /// read by the shim (MSRightStickOn): a fixed right thumbstick for the camera; the rest of the right side still looks around
+    @AppStorage("CyPortRightStick") private var rightStick = false
     /// read by the shim (MSPadView msFeel): a short tap on each on-screen button press
     @AppStorage("CyPortTouchHaptics") private var touchHaptics = true
     /// read by the shim (MSAudioSessionSetup): game sound plays with the ring/silent switch on silent
@@ -297,17 +316,38 @@ private struct LauncherView: View {
     @AppStorage("CyPortPhoneRumble") private var phoneRumble = true
     /// read by the shim (MSHeadroomOn): the game is told 6 GB of RAM and at most 5 GB for the GPU (long sessions on 12 GB phones)
     @AppStorage("CyPortMemoryHeadroom") private var memoryHeadroom = false
+    /// read by the shim (MSWriteStreamingIni): 0 the game's own effects, 1 Lighter, 2 Potato - effects the game's menu
+    /// can't turn off, switched off in engine/config/platform/mac/user.ini at Play
+    @AppStorage("CyPortGraphicsTrim") private var graphicsTrim = 0
+    /// read by the shim (user.ini at Play): parked cars on 30 % of spots instead of 80 %; textures at screen sharpness
+    @AppStorage("CyPortFewerCars") private var fewerCars = false
+    @AppStorage("CyPortLighterTextures") private var lighterTextures = false
+    /// read by the shim (MSPrepareShortSaveHome): in LiveContainer the game sees a shorter home folder (a link to the same
+    /// folder), because with LiveContainer's long path the Load Game list stays empty
+    @AppStorage("CyPortLiveContainerSaveFix") private var shortSavePath = true
+    @State private var savePathState: Int32 = -1
+    private var savePathNote: String {
+        switch savePathState {
+        case 2: return "On: the game sees a shorter path to the same saves folder, so Load Game lists your saves inside LiveContainer."
+        case 3: return "Can't be used with this LiveContainer layout - the normal path is used (see macshim.log)."
+        default: return "Off: the game uses LiveContainer's long path. Load Game may stay empty."
+        }
+    }
 
     private func on(_ f: LFocus) -> Bool { model.padConnected && model.focus == f }
     /// the controller on the rows whose values are stored here
     private func padAct(_ f: LFocus, _ k: MSPadKey, _ rep: Bool) {
         func flip(_ b: Binding<Bool>) { if k == .a { b.wrappedValue.toggle() } else { b.wrappedValue = k == .right } }
         switch f {
+        case .shortSavePath: flip($shortSavePath)
         case .smoothPacing: flip($smoothPacing)
         case .gameThread: flip($gameThread)
         case .lowLatency: flip($lowLatency)
         case .frameGen: flip($appleFrameGen)
         case .memoryHeadroom: flip($memoryHeadroom)
+        case .fewerCars: flip($fewerCars)
+        case .lighterTextures: flip($lighterTextures)
+        case .graphicsTrim: graphicsTrim = k == .a ? (graphicsTrim + 1) % 3 : max(0, min(2, graphicsTrim + (k == .right ? 1 : -1)))
         case .phoneRumble: flip($phoneRumble)
         case .vibration: flip($vibration)
         case .triggers: flip($adaptiveTriggers)
@@ -315,11 +355,16 @@ private struct LauncherView: View {
         case .touchHaptics: flip($touchHaptics)
         case .silentSound: flip($silentModeSound)
         case .mixAudio: flip($mixAudio)
-        case .lookMode: lookMode = k == .a ? (lookMode == 2 ? 1 : 2) : (k == .right ? 1 : 2)        // Stick (2) is on the left
+        case .touchStyle: touchStyle = k == .a ? 1 - touchStyle : (k == .right ? 1 : 0)                  // Cyberpunk (0) is on the left
+        case .rightStick: flip($rightStick)
         case .sensitivity:
             guard k != .a else { return }
             let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
             lookSensitivity = min(4, max(0.25, ((lookSensitivity + step) * 20).rounded() / 20))
+        case .mouseSpeed:
+            guard k != .a else { return }
+            let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
+            mouseSpeed = min(4, max(0.25, ((mouseSpeed + step) * 20).rounded() / 20))
         default: break
         }
     }
@@ -331,9 +376,9 @@ private struct LauncherView: View {
         if let i = model.notes.firstIndex(of: "recommended") { model.resolution = i }
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
-        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto")
-        lookMode = 2; touchHaptics = true; lookSensitivity = 1.5
-        silentModeSound = true; mixAudio = false
+        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0; fewerCars = false; lighterTextures = false
+        touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
+        silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
         d.set(true, forKey: "CyPortResetGameGraphics")     // the shim resets the game's graphics settings at Play
@@ -382,6 +427,22 @@ private struct LauncherView: View {
                 }
                 .disabled(model.starting || model.gameRoot == nil)
                 .padFocus(on(.update), color: .white, width: 3)
+            } else if let v = model.newerInApp {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    model.openUpdate(to: v)
+                } label: {
+                    Label("UPDATE TO CYBERPUNK \(v.name)", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.heavy)).tracking(1)
+                        .foregroundStyle(.black)
+                        .frame(width: 300, height: 42)
+                        .background(cyberYellow, in: RoundedRectangle(cornerRadius: 10))
+                }
+                .disabled(model.starting || model.gameRoot == nil)
+                .padFocus(on(.update), color: .white, width: 3)
+                Text("Your game data is \(GameData.running?.name ?? "older"). Update with the store you bought it on (Steam or GOG): only the changed files are downloaded, and your saves carry over. PLAY keeps \(GameData.running?.name ?? "this version") until then.")
+                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true).frame(width: 300, alignment: .leading)
             } else {
                 Button { model.updating = true } label: {
                     Label("Game files & version", systemImage: "checkmark.seal").font(.caption.weight(.semibold))
@@ -531,6 +592,30 @@ private struct LauncherView: View {
                               note: appleFrameGen ? "Apple's MetalFX frame generation is on in the game. Turning it off in the game turns this off too." : "Off: no Apple frame generation.")
                     switchRow(.memoryHeadroom, "Memory headroom", icon: "memorychip", isOn: $memoryHeadroom,
                               note: memoryHeadroom ? "The game plans with less memory, so iOS is less likely to close it in long sessions. Takes full effect the next time you open the app." : "Off: the game uses what Metal recommends. Turn on if the game closes by itself after a while.")
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Extra performance", systemImage: "gauge.with.dots.needle.67percent")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Picker("Extra performance", selection: $graphicsTrim) {
+                            Text("Game").tag(0)
+                            Text("Lighter").tag(1)
+                            Text("Potato").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 300)
+                        .padFocus(on(.graphicsTrim), radius: 9)
+                        Text(["Off: the graphics are what the game's own settings say.",
+                              "Turns off effects the game's Low still draws: volumetric fog, ambient occlusion, sharpening. Clouds and lighting stay.",
+                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, lamp and sign shadows, distant and contact shadows, heat haze, rain on screen. Flatter picture, most FPS."][min(max(graphicsTrim, 0), 2)])
+                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .id(LFocus.graphicsTrim)
+                    switchRow(.fewerCars, "Fewer parked cars", icon: "car.2", isOn: $fewerCars,
+                              note: fewerCars ? "Cars on 30% of parking spots instead of 80%: less to load and draw while driving. Applies at PLAY." : "Off: as many parked cars as the game puts there.")
+                    switchRow(.lighterTextures, "Lighter textures", icon: "square.grid.3x3", isOn: $lighterTextures,
+                              note: lighterTextures ? "Textures at the sharpness the screen shows, not 2-3 steps sharper: less GPU memory traffic. Slightly softer up close. Applies at PLAY." : "Off: the game's own texture sharpness.")
                     switchRow(.phoneRumble, "Phone vibration", icon: "iphone.radiowaves.left.and.right", isOn: $phoneRumble,
                               note: phoneRumble ? "With touch controls the phone rumbles like a controller would (explosions, gunfire, crashes). Off while a controller is connected." : "Off: the phone doesn't rumble.")
                     switchRow(.vibration, "Controller vibration", icon: "gamecontroller", isOn: $vibration,
@@ -541,20 +626,22 @@ private struct LauncherView: View {
                               note: kbmWithController ? "Screen, mouse and keyboard still reach the game while a controller is connected." : "Off: with a controller connected, only the controller controls the game.")
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("Touch camera", systemImage: "camera.viewfinder")
+                        Label("Touch controls look", systemImage: "gamecontroller")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
-                        Picker("Touch camera", selection: $lookMode) {
-                            Text("Stick").tag(2)
-                            Text("Swipe").tag(1)
+                        Picker("Touch controls look", selection: $touchStyle) {
+                            Text("Cyberpunk").tag(0)
+                            Text("Classic").tag(1)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 300)
-                        .padFocus(on(.lookMode), radius: 9)
-                        Text(lookMode == 2 ? "Right side is a floating stick: hold to keep turning. Same feel at any frame rate." : "Swipe the right side: the camera follows your finger's speed.")
+                        .padFocus(on(.touchStyle), radius: 9)
+                        Text(touchStyle == 0 ? "Cyberpunk HUD buttons with the game's icons; the layout changes on foot, with a gun and in a car." : "The round labelled buttons of CyPort 1.7, one layout everywhere.")
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                     }
-                    .id(LFocus.lookMode)
+                    .id(LFocus.touchStyle)
+                    switchRow(.rightStick, "Right stick for the camera", icon: "circle.circle", isOn: $rightStick,
+                              note: rightStick ? "Only the fixed right thumbstick turns the camera (no dragging on the screen to look). In a car the stick goes away and the right side looks around again." : "Off: drag on the right side of the screen to look around.")
                     switchRow(.touchHaptics, "Touch vibration", icon: "hand.tap", isOn: $touchHaptics,
                               note: touchHaptics ? "A short tap on each on-screen button press." : "Off: on-screen buttons are silent.")
                     switchRow(.silentSound, "Sound in silent mode", icon: "speaker.wave.2", isOn: $silentModeSound,
@@ -575,6 +662,24 @@ private struct LauncherView: View {
                             .tint(cyberYellow).frame(width: 300)
                     }
                     .padFocus(on(.sensitivity), dx: 1, dy: 5).id(LFocus.sensitivity)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Mouse speed", systemImage: "computermouse")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.7))
+                            Spacer()
+                            Text(String(format: "%.2f×", mouseSpeed)).font(.subheadline.monospacedDigit().weight(.semibold)).foregroundStyle(cyberYellow)
+                        }
+                        .frame(width: 300)
+                        Slider(value: $mouseSpeed, in: 0.25...4, step: 0.05)
+                            .tint(cyberYellow).frame(width: 300)
+                        Text(UIDevice.current.userInterfaceIdiom == .phone
+                             ? "Mouse and keyboard work over USB-C or Bluetooth. On iPhone, the mouse needs AssistiveTouch on (Settings › Accessibility › Touch)."
+                             : "Mouse, trackpad and keyboard work over USB-C or Bluetooth. Play full screen so the game can capture the pointer.")
+                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
+                    }
+                    .padFocus(on(.mouseSpeed), dx: 1, dy: 5).id(LFocus.mouseSpeed)
                     restoreButton
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -614,7 +719,7 @@ private struct LauncherView: View {
                             .frame(width: 300).id(LFocus.signOut)
                         }
                         HStack(alignment: .top) {
-                            Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders to Files, then import them.")
+                            Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders (or a ZIP of them) to Files, then import them.")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.45))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
@@ -623,6 +728,9 @@ private struct LauncherView: View {
                                 .padFocus(on(.importSaves), radius: 6, dx: 1, dy: 4)
                         }
                         .frame(width: 300).id(LFocus.importSaves)
+                        if LauncherModel.inLiveContainer {
+                            switchRow(.shortSavePath, "Short save path", icon: "folder", isOn: $shortSavePath, note: savePathNote)
+                        }
                     }
 
     }
@@ -734,11 +842,13 @@ private struct LauncherView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            if LauncherModel.inLiveContainer { savePathState = MSSavePathPreview(shortSavePath ? 1 : 0) }
             model.sync(); model.checkData()
             model.act = { f, k, rep in padAct(f, k, rep) }
             model.restore = { restoreDefaults() }
             model.startPad()
         }
+        .onChange(of: shortSavePath) { on in savePathState = MSSavePathPreview(on ? 1 : 0) }
         .onChange(of: appleFrameGen) { on in
             // frame generation on: smooth pacing would see the made-up frames and drop to 30 - off once, can be turned on again
             guard on, smoothPacing else { return }
@@ -749,7 +859,7 @@ private struct LauncherView: View {
             let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
             StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
         }
-        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder], allowsMultipleSelection: true) { model.importSaves($0) }
+        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder, .zip], allowsMultipleSelection: true) { model.importSaves($0) }
         .sheet(isPresented: $model.signingIn) {
             LoginSheet(store: model.source.store) { model.signedInNow() }
         }
@@ -763,6 +873,7 @@ private final class LauncherHostingController: UIHostingController<LauncherView>
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { MacShimAllowUpright() != 0 ? .allButUpsideDown : .landscape }
 }
+@_silgen_name("MSSavePathPreview") private func MSSavePathPreview(_ enabled: Int32) -> Int32   // shim/MacShim.m: 0 standalone, 1 off, 2 ready, 3 can't
 @_silgen_name("MacShimAllowUpright") private func MacShimAllowUpright() -> Int32   // shim/MacShim.m: an iPhone Duo
 
 @objc(MSSwiftLauncher) public final class MSSwiftLauncher: NSObject {
