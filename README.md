@@ -132,8 +132,10 @@ GitHub Actions (`.github/workflows/build.yml`) builds CyPort **without the game*
    runs code signed into an installed app, so this step can't be skipped; it's the same app, so its files and sign-ins stay.
 5. Open CyPort again: it plays (or, with the data left for later, asks for it – **Download from Steam, GOG or Epic…**).
 
-Steam always serves its newest Mac build; the shim knows **Steam 2.5.0** (see Requirements). A newer build may need a
-newer CyPort.
+In the phone installer, choose **Get the game** and select a Steam Mac build before downloading.
+The list shows accessible branches with Mac manifests, including the current public build when available.
+Steam may offer only one build. The Steam data download uses the same build as the program. If Steam
+retires it, set up the program again. CyPort has been tested with **Steam 2.5.0** (see Requirements).
 
 ### Download the game from Steam
 `tools/steam_download.sh` signs in to Steam and downloads **Cyberpunk 2077 for Mac (Apple Silicon / arm64)** from the account

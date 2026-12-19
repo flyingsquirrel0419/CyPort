@@ -33,9 +33,37 @@ enum StoreKind: String, CaseIterable, Identifiable {
     }
 }
 
+struct SteamBuildList: View {
+    let builds: [SteamStore.MacBuild]
+    let choose: (SteamStore.MacBuild) -> Void
+    let back: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            CyHeading(text: "Game version", icon: "square.stack")
+            Text(builds.count == 1 ? "Steam offers one accessible Mac build." :
+                 "Choose a Mac build. Use the same build for the game program and data.").cyNote()
+            ForEach(builds, id: \.branch) { build in
+                Button { choose(build) } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(build.branch == "public" ? "Latest (public)" : build.branch).bold()
+                            if !build.detail.isEmpty { Text(build.detail).font(.subheadline) }
+                            Text("Build " + build.id).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                    }.padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                }.foregroundStyle(cyberYellow)
+            }
+            Button("Back", action: back).buttonStyle(CySecondaryButtonStyle())
+        }.cyCard()
+    }
+}
+
 @MainActor
 final class StoreModel: ObservableObject {
-    enum Phase { case choose, preparing(String), ready, downloading, done(String), failed(String) }
+    enum Phase { case choose, versions([SteamStore.MacBuild]), preparing(String), ready, downloading, done(String), failed(String) }
     enum Destination: Equatable { case phone, folder(URL) }
     let downloadRoot: URL, internalRoot: URL, bookmarkKey: String
     /// Update Cyberpunk: the game folder in use; only the files that differ from what the app's game program needs are downloaded into it
@@ -70,7 +98,17 @@ final class StoreModel: ObservableObject {
     }
     var resuming: Bool { FileManager.default.fileExists(atPath: gameFolder.appendingPathComponent(".cyport-download.json").path) }
 
-    func prepare(_ s: StoreKind) {
+    // The installer passes the source directly. After installation game.plist holds the same name.
+    var installerSource: String?
+    private var steamSource: String? {
+        if let installerSource { return installerSource }
+        guard let dir = GameData.selected?.dir ?? GameData.runningDir,
+              let source = NSDictionary(contentsOf: dir.appendingPathComponent("game.plist"))?["source"] as? String,
+              source.hasPrefix("Steam build ") else { return nil }
+        return source
+    }
+
+    func prepare(_ s: StoreKind, selection: SteamStore.MacBuild? = nil) {
         store = s; plan = nil
         phase = .preparing("Checking your \(s.rawValue) library…")
         task = Task {
@@ -78,7 +116,18 @@ final class StoreModel: ObservableObject {
                 let say: (String) -> Void = { m in Task { @MainActor in self.phase = .preparing(m) } }
                 let p: DLPlan
                 switch s {
-                case .steam: p = try await SteamStore.shared.plan(progress: say)
+                case .steam:
+                    let build: SteamStore.MacBuild
+                    if let selection { build = selection }
+                    else {
+                        let options = try await SteamStore.shared.macBuilds()
+                        guard let source = steamSource else { phase = .versions(options); return }
+                        guard let match = options.first(where: { $0.name == source }) else {
+                            throw StoreError(source + " is no longer available. Set up the game program again to select a new version.")
+                        }
+                        build = match
+                    }
+                    p = try await SteamStore.shared.plan(selection: build, progress: say)
                 case .gog:
                     if gogBuilds.isEmpty { gogBuilds = try await GOGStore.shared.builds() }
                     // the very build of the app's game program - again each time, since the Update screen can switch version
@@ -223,6 +272,8 @@ struct StoreView: View {
     @ViewBuilder var content: some View {
         switch model.phase {
         case .choose: storeList
+        case .versions(let builds):
+            SteamBuildList(builds: builds, choose: { model.prepare(.steam, selection: $0) }, back: { model.phase = .choose })
         case .preparing(let m): HStack(spacing: 12) { ProgressView(); Text(m).foregroundColor(.white) }
         case .failed(let m):
             Text(m).foregroundColor(.orange)
@@ -334,7 +385,7 @@ struct StoreView: View {
     @ViewBuilder func versionNote(_ s: StoreKind, _ p: DLPlan) -> some View {
         let digits = Game.versionDigits(p.versionName)
         if s == .steam {
-            Text("Steam always has its newest version. If it's newer than \(Game.appVersion), the game may not start: then get the CyPort for that version.")
+            Text("The Steam build must match your game program.")
                 .font(.caption).foregroundColor(.orange)
         } else if digits != Game.versionDigits(Game.appVersion) {
             Text("This is not the same version as your app (\(Game.appVersion)). The game data and the game program must match: pick the matching version, or set up CyPort with the same version.")

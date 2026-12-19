@@ -18,7 +18,33 @@ private actor FetchProbe {
 
 @main
 struct StoreDownloadTests {
+    static func checkSteamBuilds() throws {
+        let info = KV.parse("""
+        "branches" {
+          "old" { "buildid" "100" "description" "Earlier version" }
+          "public" { "buildid" "200" }
+          "private" { "buildid" "300" "pwdrequired" "1" }
+          "pc" { "buildid" "400" }
+          "invalid" { "buildid" "500" }
+        }
+        "1" { "config" { "oslist" "macos" } "manifests" {
+          "public" { "gid" "101" } "old" "102" "private" "103" "invalid" "0"
+        } }
+        "2" { "config" { "oslist" "windows" } "manifests" { "pc" "104" } }
+        "3" { "config" { "oslist" "macos" } "dlcappid" "90" "manifests" { "public" "105" } }
+        """)
+        let options = try SteamStore.macBuilds(in: info)
+        precondition(options.map { $0.branch } == ["public", "old"])
+        precondition(options[0].name == "Steam build 200")
+        precondition(options[0].depots.map { $0.gid } == [101, 105])
+        precondition(options[1].name == "Steam build 100 (old)")
+        precondition(options[1].depots.map { $0.gid } == [102])
+        precondition(options[1].detail == "Earlier version")
+        precondition((try? SteamStore.macBuilds(in: KV())) == nil)
+    }
+
     static func main() async throws {
+        try checkSteamBuilds()
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)

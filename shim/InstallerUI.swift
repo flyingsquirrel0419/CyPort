@@ -28,7 +28,7 @@ private final class InstallerHostingController: UIHostingController<InstallerVie
 final class InstallerModel: ObservableObject {
     enum Source { case steam, local }
     enum Phase {
-        case start, working(String), ready(GameInstaller.Prepared), downloading
+        case start, versions([SteamStore.MacBuild]), working(String), ready(GameInstaller.Prepared), downloading
         case local(GameInstaller.Local, URL)            // a picked copy, checked; URL = the security-scoped pick
         case data(GameInstaller.Result)                // step 2: the game data
         case done(GameInstaller.Result), failed(String) // done = step 3: install
@@ -79,11 +79,16 @@ final class InstallerModel: ObservableObject {
     var busy: Bool { switch phase { case .working, .downloading: return true; default: return false } }
 
     // Steam
-    func prepare() {
+    func prepare(_ selection: SteamStore.MacBuild? = nil) {
         phase = .working("Checking your Steam library…")
         task = Task {
             do {
-                let p = try await installer.prepare { m in Task { @MainActor in self.phase = .working(m) } }
+                guard let selection else {
+                    let builds = try await SteamStore.shared.macBuilds()
+                    phase = .versions(builds)
+                    return
+                }
+                let p = try await installer.prepare(selection: selection) { m in Task { @MainActor in self.phase = .working(m) } }
                 phase = .ready(p)
             } catch is CancellationError { phase = .start }
             catch { fail(error) }
@@ -96,7 +101,9 @@ final class InstallerModel: ObservableObject {
         run {
             defer { Task { @MainActor in DownloadPiP.shared.end() } }
             try await inst.downloader(p).run { pr in Task { @MainActor in self.progress = pr; DownloadPiP.shared.update(pr) } }
-            return try inst.build(p) { m in Task { @MainActor in self.phase = .working(m) } }
+            let result = try inst.build(p) { m in Task { @MainActor in self.phase = .working(m) } }
+            UserDefaults.standard.set(p.buildName, forKey: "CyPortInstallerSteamSource")
+            return result
         } cancelled: { self.phase = .ready(p) }
     }
 
@@ -116,7 +123,9 @@ final class InstallerModel: ObservableObject {
         let inst = installer
         run {
             defer { u.stopAccessingSecurityScopedResource() }
-            return try inst.build(l) { m in Task { @MainActor in self.phase = .working(m) } }
+            let result = try inst.build(l) { m in Task { @MainActor in self.phase = .working(m) } }
+            UserDefaults.standard.removeObject(forKey: "CyPortInstallerSteamSource")
+            return result
         } cancelled: { self.phase = .start }
     }
     func back() {
@@ -185,6 +194,8 @@ struct InstallerView: View {
     @ViewBuilder var content: some View {
         switch model.phase {
         case .start: choose
+        case .versions(let builds):
+            SteamBuildList(builds: builds, choose: { model.prepare($0) }, back: { model.phase = .start })
         case .working(let m):
             HStack(spacing: 12) { ProgressView().tint(cyberYellow); Text(m).font(.subheadline).foregroundStyle(.white) }.cyCard()
         case .ready(let p): ready(p)
@@ -276,10 +287,10 @@ struct InstallerView: View {
             CyHeading(text: "Steam · Cyberpunk 2077", icon: "cloud")
             row("Version", p.buildName)
             row("Game program", gb(p.plan.totalBytes, 2))
-            Text("Steam always has its newest version. CyPort is tested with Steam 2.5.0; a newer one may need a newer CyPort.")
+            Text("CyPort was tested with Steam 2.5.0. Other builds may require a newer CyPort.")
                 .font(.caption).foregroundStyle(cyberYellow.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
-                Button("Back") { model.phase = .start }.buttonStyle(CySecondaryButtonStyle())
+                Button("Change version") { model.prepare() }.buttonStyle(CySecondaryButtonStyle())
                 Button { model.start(p) } label: { Label("Download", systemImage: "arrow.down.circle") }
                     .buttonStyle(CyPrimaryButtonStyle(fill: true))
             }
@@ -333,6 +344,7 @@ struct InstallerView: View {
                 let m = StoreModel(downloadRoot: InstallerModel.docs.appendingPathComponent("Cyberpunk 2077 (downloading)"),
                                    internalRoot: InstallerModel.docs.appendingPathComponent("Cyberpunk 2077"),
                                    bookmarkKey: InstallerModel.dataBookmarkKey)
+                m.installerSource = UserDefaults.standard.string(forKey: "CyPortInstallerSteamSource")
                 m.afterDone = { dataStore = nil; model.phase = .done(r) }
                 dataStore = m
             } label: { Label("Download the game data", systemImage: "arrow.down.circle") }

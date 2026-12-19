@@ -1011,11 +1011,36 @@ final class SteamStore: @unchecked Sendable {
 
     struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32?; var app: UInt32 = Game.steamApp }
 
-    /// the app's Mac depots (base game, owned DLC, English) from Steam's app info
-    func macDepots(app: UInt32 = Game.steamApp) async throws -> (depots: [Depot], buildID: String) {
-        let info = try await appInfo(app)
+    struct MacBuild {
+        let branch: String
+        let id: String
+        let detail: String
+        let depots: [Depot]
+        var name: String { "Steam build " + id + (branch == "public" ? "" : " (" + branch + ")") }
+    }
+
+    func macBuilds() async throws -> [MacBuild] {
+        let info = try await appInfo(Game.steamApp)
         guard let depots = info["depots"] else { throw StoreError("Steam app info has no depots") }
-        return try macDepots(depots, app: app)
+        return try Self.macBuilds(in: depots)
+    }
+
+    static func macBuilds(in depots: KV) throws -> [MacBuild] {
+        let branches = depots["branches"]
+        let names = ["public"] + (branches?.children.map { $0.0 }.filter { $0 != "public" }.sorted() ?? [])
+        var builds: [MacBuild] = []
+        for branch in names {
+            let meta = branches?[branch]
+            let locked = meta?["pwdrequired"]?.string?.lowercased() ?? "0"
+            guard ["0", "false"].contains(locked),
+                  let id = meta?["buildid"]?.string, UInt64(id) != nil,
+                  let files = try? macDepots(depots, app: Game.steamApp, branch: branch),
+                  files.contains(where: { $0.dlc == nil }) else { continue }
+            let detail = meta?["description"]?.string ?? ""
+            builds.append(MacBuild(branch: branch, id: id, detail: detail, depots: files))
+        }
+        guard !builds.isEmpty else { throw StoreError("Steam lists no available Mac build for Cyberpunk 2077.") }
+        return builds
     }
 
     /// where Steam Cloud keeps Cyberpunk's saves, from the app info (ufs > savefiles: root + path), e.g.
@@ -1054,8 +1079,7 @@ final class SteamStore: @unchecked Sendable {
         return root["appinfo"] ?? root.children.first?.1 ?? root
     }
 
-    private func macDepots(_ depots: KV, app: UInt32) throws -> (depots: [Depot], buildID: String) {
-        let build = depots["branches"]?["public"]?["buildid"]?.string ?? "?"
+    static func macDepots(_ depots: KV, app: UInt32, branch: String) throws -> [Depot] {
         var out: [Depot] = []
         for (k, d) in depots.children {
             guard let id = UInt32(k) else { continue }
@@ -1069,13 +1093,13 @@ final class SteamStore: @unchecked Sendable {
             guard lang.isEmpty || lang == "english" else { continue }
             guard d["depotfromapp"] == nil else { continue }
             guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
-            let pub = d["manifests"]?["public"]
-            guard let gs = pub?["gid"]?.string ?? pub?.string, let gid = UInt64(gs) else { continue }
+            let manifest = d["manifests"]?[branch]
+            guard let gs = manifest?["gid"]?.string ?? manifest?.string, let gid = UInt64(gs), gid != 0 else { continue }
             out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }, app: app))
         }
-        storeLog("steam: app \(app) Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), build \(build)")
+        storeLog("steam: app \(app) Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), branch \(branch)")
         guard !out.isEmpty else { throw StoreError("Steam lists no Mac download for Cyberpunk 2077.") }
-        return (out, build)
+        return out
     }
 
     struct Server { let host: String }
@@ -1103,13 +1127,23 @@ final class SteamStore: @unchecked Sendable {
 
     /// the whole download: every owned Mac depot's files, chunk by chunk (`scope`: the app takes only the data
     /// folders, the Mac download tool also the arm64 program, Cyberpunk2077.app)
-    func plan(scope: GameFiles.Scope = .data, progress: @escaping (String) -> Void) async throws -> DLPlan {
-        let (base, build) = try await macDepots()
-        var depots = base
+    func plan(scope: GameFiles.Scope = .data, selection: MacBuild? = nil, progress: @escaping (String) -> Void) async throws -> DLPlan {
+        let selected: MacBuild
+        if let selection { selected = selection }
+        else {
+            guard let current = try await macBuilds().first(where: { $0.branch == "public" }) else {
+                throw StoreError("Steam lists no public Mac build.")
+            }
+            selected = current
+        }
+        let branch = selected.branch, build = selected.id
+        var depots = selected.depots
         // Phantom Liberty's Mac files are depots of the DLC's own app (2138330), not of the game's: without asking for it
         // the download had only the base game (issue #33). Not owned / not listed: base game only, as before.
         do {
-            let (dlc, _) = try await macDepots(app: Game.steamPhantomLiberty)
+            let info = try await appInfo(Game.steamPhantomLiberty)
+            guard let entries = info["depots"] else { throw StoreError("No DLC depots") }
+            let dlc = try Self.macDepots(entries, app: Game.steamPhantomLiberty, branch: branch)
             let have = Set(depots.map(\.id)); depots += dlc.filter { !have.contains($0.id) }
         } catch {
             try Task.checkCancellation()
@@ -1129,7 +1163,7 @@ final class SteamStore: @unchecked Sendable {
                 storeLog("steam: depot \(d.id) not available to this account (result \(kr.i32(1) ?? 2))"); continue
             }
             keys[d.id] = key; if d.dlc == nil { ownedAny = true }
-            var cb = PBWriter(); cb.u(1, UInt64(d.app)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
+            var cb = PBWriter(); cb.u(1, UInt64(d.app)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, branch)
             let code = try await cm.service("ContentServerDirectory.GetManifestRequestCode#1", cb, authed: true).u(1) ?? 0
             var manifest: Data?
             var last: Error = StoreError("no server")
@@ -1160,7 +1194,7 @@ final class SteamStore: @unchecked Sendable {
         let pickedLinks = GameFiles.pickLinks(links, files: files, scope: scope)
         let refs = chunks, ks = keys, hosts = servers.map(\.host)
         let pool = HostPool(hosts)
-        return DLPlan(files: picked, chunkCount: refs.count, version: scope == .data ? "steam-\(build)" : "steam-\(build)-\(scope)", versionName: "Steam build \(build)", fetch: { i in
+        return DLPlan(files: picked, chunkCount: refs.count, version: scope == .data ? "steam-\(build)" : "steam-\(build)-\(scope)", versionName: selected.name, fetch: { i in
             let c = refs[i]; var last: Error = StoreError("chunk")
             for attempt in 0..<6 {
                 let host = pool.take()
@@ -1908,8 +1942,8 @@ enum GameData {
         return need
     }
 
-    /// does the store offer the game data of the app's version? Decided by the version files (Steam and Epic only
-    /// have their newest version; GOG keeps every one).
+    /// does the store offer the game data of the app's version? Decided by the version files (Steam lists branches,
+    /// GOG offers versioned builds and Epic offers the live build).
     static func checkVersion(_ p: DLPlan) throws {
         guard let e = expected else { return }
         let offered = Dictionary(p.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })

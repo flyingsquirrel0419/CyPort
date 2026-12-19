@@ -77,10 +77,10 @@ final class GameInstaller: @unchecked Sendable {
 
     // MARK: 1. what to download
 
-    func prepare(progress: @escaping (String) -> Void) async throws -> Prepared {
+    func prepare(selection: SteamStore.MacBuild, progress: @escaping (String) -> Void) async throws -> Prepared {
         // the whole Mac game's file list (for the sizes of the version files the starter picks the game by), then
         // only the program is downloaded (a few hundred MB; the data comes later through the normal download screen)
-        let all = try await SteamStore.shared.plan(scope: .all, progress: progress)
+        let all = try await SteamStore.shared.plan(scope: .all, selection: selection, progress: progress)
         let app = GameFiles.appBundle + "/"
         var p = all
         p.files = all.files.filter { $0.path.lowercased().hasPrefix(app) }
