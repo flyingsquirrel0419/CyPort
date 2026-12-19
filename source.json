@@ -13,6 +13,16 @@
       "versions": [
         {
           "version": "2.3.1",
+          "buildVersion": "5314029",
+          "date": "2026-12-19T16:47:58Z",
+          "localizedDescription": "v1.8-fork.4 — Choose an available Steam Mac build before downloading. Steam game data matches the selected program build.",
+          "downloadURL": "https://github.com/flyingsquirrel0419/CyPort/releases/download/v1.8-fork.4/CyPort-unsigned.ipa",
+          "size": 4068816,
+          "minOSVersion": "18.0",
+          "sha256": "77e80e0780dce31837f12d20d1089ec7f3668fda9dc5281464f74a3ad179c3c6"
+        },
+        {
+          "version": "2.3.1",
           "buildVersion": "5314028",
           "date": "2026-12-19T16:32:15Z",
           "localizedDescription": "v1.8-fork.3 — Steam playing status, playtime, achievements and Steam Cloud fixes.",
