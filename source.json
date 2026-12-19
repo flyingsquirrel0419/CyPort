@@ -1,0 +1,36 @@
+{
+  "name": "CyPort Fork",
+  "identifier": "io.github.flyingsquirrel0419.cyport",
+  "sourceURL": "https://raw.githubusercontent.com/flyingsquirrel0419/CyPort/main/source.json",
+  "iconURL": "https://raw.githubusercontent.com/flyingsquirrel0419/CyPort/main/app/icons/AppIcon1024.png",
+  "apps": [
+    {
+      "name": "CyPort",
+      "bundleIdentifier": "com.example.cyport",
+      "developerName": "Thijs2004 / flyingsquirrel0419",
+      "localizedDescription": "Run your own Mac copy of Cyberpunk 2077 on iPhone and iPad. This unofficial prerelease includes no game files. Phone setup requires Steam ownership.",
+      "iconURL": "https://raw.githubusercontent.com/flyingsquirrel0419/CyPort/main/app/icons/AppIcon1024.png",
+      "versions": [
+        {
+          "version": "2.3.1",
+          "buildVersion": "5314028",
+          "date": "2026-12-19T16:32:15Z",
+          "localizedDescription": "v1.8-fork.3 — Steam playing status, playtime, achievements and Steam Cloud fixes.",
+          "downloadURL": "https://github.com/flyingsquirrel0419/CyPort/releases/download/v1.8-fork.3/CyPort-unsigned.ipa",
+          "size": 4051659,
+          "minOSVersion": "18.0",
+          "sha256": "cdb5bc827bdc8fcc8272f9f4df6bcfd0fa48a9e23b3f3b62ff5952417c43fdac"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "get-task-allow",
+          "com.apple.developer.kernel.increased-memory-limit",
+          "com.apple.developer.kernel.extended-virtual-addressing"
+        ],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}
