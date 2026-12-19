@@ -183,6 +183,7 @@ private final class LauncherModel: ObservableObject {
         stopPad()                                              // from here on the controller is the game's
         GameCloud.auditLocalSaves()                            // "save audit:" lines: what the Load Game list should show
         GameCloud.startWatching()
+        SteamPlay.start()
         ModStore.notePlay(gameRoot: MSSwiftLauncher.gameRoot)  // for the Mods screen's "since the last Play"
         if haptic { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
         onPlay(resolution, overlay)

@@ -50,6 +50,7 @@ enum CloudSource: String, CaseIterable, Identifiable {
         switch self {
         case .gog: for slot in slots { try await GOGCloud.send(files.filter { $0.rel.hasPrefix(slot + "/") }) }
         case .steam:
+            await SteamPlay.beginUpload(); defer { SteamPlay.endUpload() }
             // one slot per upload batch, one after another: all of them in one batch got result 108 (too many
             // pending) on every try once a few slots were waiting (2026-11-21). Slots that went up count even when a
             // later one fails; the rest go next time.
@@ -983,5 +984,85 @@ extension EpicManifest {
         m.append(z)
         let model = try EpicManifest(m)                                   // read back: proves it parses, and gives chunk paths
         return (m, model, chunkFiles)
+    }
+}
+
+// MARK: - Steam playing status and achievements
+
+/// On a computer the Steam client tells Steam which game is running (the "playing" status and the playtime) and passes
+/// on the achievements the game unlocks. There is no Steam client on iOS: libGameServicesSteam's achievement calls go
+/// nowhere and Steam never hears the game runs. While the game runs CyPort says so itself on its own Steam connection,
+/// and sends the achievements the game unlocked (caught by the shim, Documents/steam_achievements.txt).
+enum SteamPlay {
+    private static var task: Task<Void, Never>?
+    private static var noted: Set<String> = []
+    static var achievementsFile: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("steam_achievements.txt")
+    }
+    static let sentKey = "CyPortSteamAchievementsSent"
+    /// the game counts as running on Steam (not in the background, no Steam Cloud upload going on)
+    private static let lock = NSLock()
+    private static var _background = false, _uploads = 0, _said = false
+    private static func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+    private static var shouldPlay: Bool { locked { task != nil && !_background && _uploads == 0 } }
+
+    /// Steam answers a Steam Cloud upload with result 10 (busy) while the account plays the game - the Steam client
+    /// only uploads after the game quits. Around an upload CyPort says "not playing", then "playing" again.
+    static func beginUpload() async {
+        let was = locked { () -> Bool in _uploads += 1; return _said }
+        if was { try? await SteamStore.shared.sendPlaying(false); locked { _said = false }; try? await Task.sleep(nanoseconds: 2_000_000_000) }
+    }
+    static func endUpload() { locked { _uploads -= 1 } }
+
+    /// called when PLAY is tapped: only for the Steam build with a Steam account signed in
+    static func start() {
+        guard task == nil, SteamStore.shared.signedIn, CloudSource.preferred == .steam || steamBuild() else { return }
+        // in the background the game isn't played (and iOS may end the app there: Steam would keep "playing" until its
+        // connection times out, and refuse the next upload with "busy")
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in
+            let was = locked { () -> Bool in _background = true; return _said }
+            if was { Task { try? await SteamStore.shared.sendPlaying(false); locked { _said = false }; storeLog("steam: in the background - not playing") } }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in
+            locked { _background = false }
+        }
+        task = Task.detached(priority: .utility) {
+            var told = false, tries = 0
+            while !Task.isCancelled {
+                do {
+                    let fresh = try await SteamStore.shared.ensureOnline()
+                    let said = locked { _said }
+                    if shouldPlay && (fresh || !said) {     // a new connection (also after a cloud sync) or back: say it again
+                        locked { _said = true }
+                        try await SteamStore.shared.sendPlaying(true)
+                        if !told { storeLog("steam: playing Cyberpunk 2077 - Steam shows it and counts the playtime") }
+                        told = true
+                    }
+                    await sendAchievements()
+                    tries = 0
+                } catch {
+                    tries += 1
+                    if tries <= 3 { storeLog("steam: playing status: \(error.localizedDescription)") }
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
+    }
+    private static func steamBuild() -> Bool {
+        guard let e = FileManager.default.enumerator(at: Bundle.main.bundleURL, includingPropertiesForKeys: nil) else { return false }
+        for case let u as URL in e where u.lastPathComponent == "libGameServicesSteam.dylib" { return true }
+        return false
+    }
+    static func sendAchievements() async {
+        guard let text = try? String(contentsOf: achievementsFile, encoding: .utf8) else { return }
+        var done = Set(UserDefaults.standard.stringArray(forKey: sentKey) ?? [])
+        var want: [String] = []
+        for l in text.split(separator: "\n") { let n = String(l).trimmingCharacters(in: .whitespaces); if !n.isEmpty, !done.contains(n), !want.contains(n) { want.append(n) } }
+        guard !want.isEmpty, want.contains(where: { !noted.contains($0) }) else { return }
+        do {
+            let sent = try await SteamStore.shared.unlockAchievements(want)
+            done.formUnion(sent); UserDefaults.standard.set(Array(done), forKey: sentKey)
+        } catch { storeLog("steam: achievements: \(error.localizedDescription)") }
+        noted.formUnion(want)               // not in Steam's list: said once, tried again when a new one comes
     }
 }
