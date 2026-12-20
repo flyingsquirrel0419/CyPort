@@ -1009,13 +1009,24 @@ final class SteamStore: @unchecked Sendable {
         return out as Data
     }
 
-    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32?; var app: UInt32 = Game.steamApp }
+    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32?; var app: UInt32 = Game.steamApp; var compressedBytes: Int64? = nil }
 
     struct MacBuild {
         let branch: String
         let id: String
         let detail: String
         let depots: [Depot]
+        // PICS describes the whole base Mac depots, not the app's filtered download or any DLC.
+        var baseDownloadBytes: Int64? {
+            var total: Int64 = 0
+            for depot in depots where depot.dlc == nil {
+                guard let size = depot.compressedBytes, size > 0 else { return nil }
+                let (sum, overflow) = total.addingReportingOverflow(size)
+                guard !overflow else { return nil }
+                total = sum
+            }
+            return total > 0 ? total : nil
+        }
         var name: String { "Steam build " + id + (branch == "public" ? "" : " (" + branch + ")") }
     }
 
@@ -1095,7 +1106,8 @@ final class SteamStore: @unchecked Sendable {
             guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
             let manifest = d["manifests"]?[branch]
             guard let gs = manifest?["gid"]?.string ?? manifest?.string, let gid = UInt64(gs), gid != 0 else { continue }
-            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }, app: app))
+            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }, app: app,
+                             compressedBytes: manifest?["download"]?.string.flatMap { Int64($0) }))
         }
         storeLog("steam: app \(app) Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), branch \(branch)")
         guard !out.isEmpty else { throw StoreError("Steam lists no Mac download for Cyberpunk 2077.") }

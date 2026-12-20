@@ -28,17 +28,30 @@ struct StoreDownloadTests {
           "invalid" { "buildid" "500" }
         }
         "1" { "config" { "oslist" "macos" } "manifests" {
-          "public" { "gid" "101" } "old" "102" "private" "103" "invalid" "0"
+          "public" { "gid" "101" "size" "3000000000" "download" "2000000000" } "old" "102" "private" "103" "invalid" "0"
         } }
         "2" { "config" { "oslist" "windows" } "manifests" { "pc" "104" } }
-        "3" { "config" { "oslist" "macos" } "dlcappid" "90" "manifests" { "public" "105" } }
+        "3" { "config" { "oslist" "macos" } "dlcappid" "90" "manifests" { "public" { "gid" "105" "download" "999" } } }
+        "4" { "config" { "oslist" "macos" } "manifests" {
+          "public" { "gid" "106" "download" "1500000000" }
+          "old" { "gid" "107" "download" "100" }
+        } }
         """)
         let options = try SteamStore.macBuilds(in: info)
         precondition(options.map { $0.branch } == ["public", "old"])
         precondition(options[0].name == "Steam build 200")
-        precondition(options[0].depots.map { $0.gid } == [101, 105])
+        precondition(options[0].depots.map { $0.gid } == [101, 105, 106])
         precondition(options[1].name == "Steam build 100 (old)")
-        precondition(options[1].depots.map { $0.gid } == [102])
+        precondition(options[1].depots.map { $0.gid } == [102, 107])
+        precondition(options[0].baseDownloadBytes == 3_500_000_000)
+        precondition(options[1].baseDownloadBytes == nil) // The legacy manifest has no size.
+        let overflow = KV.parse("""
+        "branches" { "public" { "buildid" "200" } }
+        "1" { "config" { "oslist" "macos" } "manifests" { "public" { "gid" "101" "download" "9223372036854775807" } } }
+        "2" { "config" { "oslist" "macos" } "manifests" { "public" { "gid" "102" "download" "1" } } }
+        """)
+        let overflowingBuild = try SteamStore.macBuilds(in: overflow)[0]
+        precondition(overflowingBuild.baseDownloadBytes == nil)
         precondition(options[1].detail == "Earlier version")
         precondition((try? SteamStore.macBuilds(in: KV())) == nil)
     }

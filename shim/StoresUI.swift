@@ -43,6 +43,7 @@ struct SteamBuildList: View {
             CyHeading(text: "Game version", icon: "square.stack")
             Text(builds.count == 1 ? "Steam offers one accessible Mac build." :
                  "Choose a Mac build. Use the same build for the game program and data.").cyNote()
+            Text("Sizes are Steam estimates for the full Mac base game, excluding DLC.").cyNote()
             ForEach(builds, id: \.branch) { build in
                 Button { choose(build) } label: {
                     HStack {
@@ -50,6 +51,13 @@ struct SteamBuildList: View {
                             Text(build.branch == "public" ? "Latest (public)" : build.branch).bold()
                             if !build.detail.isEmpty { Text(build.detail).font(.subheadline) }
                             Text("Build " + build.id).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+                            if let bytes = build.baseDownloadBytes {
+                                Text("Estimated download: " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal))
+                                    .font(.caption).foregroundStyle(.white.opacity(0.8))
+                            } else {
+                                Text("Download size not listed by Steam")
+                                    .font(.caption).foregroundStyle(.white.opacity(0.8))
+                            }
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
