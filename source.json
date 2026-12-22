@@ -13,6 +13,16 @@
       "versions": [
         {
           "version": "2.3.1",
+          "buildVersion": "5314032",
+          "date": "2026-12-22T08:57:43Z",
+          "localizedDescription": "v1.8-fork.7 — Keeps bounded download prefetch active during stalled ordered writes. Finish downloads in progress before updating.",
+          "downloadURL": "https://github.com/flyingsquirrel0419/CyPort/releases/download/v1.8-fork.7/CyPort-unsigned.ipa",
+          "size": 4032539,
+          "minOSVersion": "18.0",
+          "sha256": "9009b5bb362dc31bb9f25d96c68fb55416372890e43b5663f45c83e1eadf55ee"
+        },
+        {
+          "version": "2.3.1",
           "buildVersion": "5314031",
           "date": "2026-12-22T08:10:17Z",
           "localizedDescription": "v1.8-fork.6 — Choose whether to download Phantom Liberty from Steam. Base game only is the default; owned DLC is optional. Resume records distinguish content selection. Finish in-progress downloads before updating.",
