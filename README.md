@@ -143,19 +143,20 @@ that owns it – the same Steam client as the in-app download (`shim/StoresCore.
 ```bash
 STEAM_USER=<steam account> ./build.sh                          # download Cyberpunk2077.app, then build as usual
 tools/steam_download.sh --user <steam account> --out steam-game  # only download (prints the Cyberpunk2077.app path)
-tools/steam_download.sh --user <steam account> --all             # also the game data (~65 GB), to copy to the device yourself
+tools/steam_download.sh --user <steam account> --all             # also base game data (~65 GB)
+tools/steam_download.sh --user <steam account> --all --include-dlc # also Phantom Liberty (requires ownership)
 tools/steam_download.sh --sign-out                               # forget the saved sign-in
 ```
 - **Sign-in:** password (asked for, or `STEAM_PASSWORD`), then Steam Guard: the email code, the Steam app code, or approve the
   sign-in in the Steam app (`STEAM_GUARD_CODE` skips the question). The password is never stored; Steam's sign-in token is kept
   in `~/.cyport/steam-credentials.json` (mode 0600), so later runs don't ask again.
 - **What it downloads:** the public branch of Steam's Mac depots (app 1091500). By default only `Cyberpunk2077.app` (what the
-  build needs); `--all` (or `STEAM_ALL=1` with `build.sh`) adds `archive`, `engine`, `r6`. Interrupted downloads resume.
+  build needs); `--all` (or `STEAM_ALL=1` with `build.sh`) adds base game data (`archive`, `engine`, `r6`). Add `--include-dlc` (or `STEAM_INCLUDE_DLC=1` with `STEAM_ALL=1`) to include owned Phantom Liberty explicitly. Interrupted downloads resume when the same content selection and manifests match. The iPhone data downloader asks after selecting a Steam build; Phantom Liberty is off by default.
   Files are kept exactly as Steam ships them (the shim recognises the game program by its md5) and the tool checks that the
   game program has arm64 code.
 - **Version:** Steam serves its current Mac build. CyPort's patches target GOG 2.3.1 and **Steam 2.5.0**; a newer Steam build
   needs updated patches (`build.sh` says so: "not in kMSGames").
-- Options for `build.sh`: `STEAM_DIR` (download folder, default `./steam-game`), `STEAM_ALL=1`. `Build CyPort.command` also
+- Options for `build.sh`: `STEAM_DIR` (download folder, default `./steam-game`), `STEAM_ALL=1`, `STEAM_INCLUDE_DLC=1` (with `STEAM_ALL=1`). `Build CyPort.command` also
   takes a Steam account name instead of a dragged-in app. `CYPORT_VERBOSE=1` shows the store log.
 
 ### Free Apple ID (SideStore / LiveContainer)

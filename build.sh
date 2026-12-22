@@ -11,7 +11,7 @@
 #                to Steam, downloads + converts the game program itself and writes an IPA to install over it (see README).
 # No game on this Mac? Download it (arm64 Mac version) from the Steam account that owns it:
 #                STEAM_USER=<steam account> ./build.sh      (asks for the password + Steam Guard; tools/steam_download.sh)
-#                STEAM_DIR=/path (default ./steam-game)   STEAM_ALL=1 also downloads the game data (~65 GB)
+#                STEAM_DIR=/path (default ./steam-game)   STEAM_ALL=1 also downloads the base game data (~65 GB); STEAM_INCLUDE_DLC=1 adds owned Phantom Liberty
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Several game versions in ONE app: GAME_APPS="/path/2.31a/Cyberpunk2077.app|/path/2.5/Cyberpunk2077.app" - each goes into
@@ -22,6 +22,7 @@ if [ -z "${GAME_APP:-}" ] && [ -n "${STEAM_USER:-}" ]; then
   STEAM_DIR="${STEAM_DIR:-$HERE/steam-game}"
   echo "==> 0/4 download Cyberpunk 2077 for Mac (arm64) from Steam ($STEAM_USER) into $STEAM_DIR"
   STEAM_ARGS=(--user "$STEAM_USER" --out "$STEAM_DIR"); [ "${STEAM_ALL:-0}" = "1" ] && STEAM_ARGS+=(--all)
+  [ "${STEAM_INCLUDE_DLC:-0}" = "1" ] && STEAM_ARGS+=(--include-dlc)
   GAME_APP="$("$HERE/tools/steam_download.sh" "${STEAM_ARGS[@]}" | tail -n 1)"
   [ -n "$GAME_APP" ] || { echo "Steam download failed"; exit 1; }
 fi

@@ -17,15 +17,17 @@ struct Options {
     var user: String?
     var out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("steam-game")
     var scope: GameFiles.Scope = .program
+    var includeDLC = false
     var signOut = false
     var credentials = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cyport/steam-credentials.json")
 
     static let usage = """
-    usage: cyport-steam --user <steam account> [--out <folder>] [--all] [--credentials <file>]
+    usage: cyport-steam --user <steam account> [--out <folder>] [--all] [--include-dlc] [--credentials <file>]
            cyport-steam --sign-out
       --user         Steam account name (the one that owns Cyberpunk 2077). Not needed again once signed in.
       --out          download folder (default ./steam-game); Cyberpunk2077.app ends up in it. Re-running resumes.
       --all          also download the game data (archive, engine, r6, ~65 GB), not only Cyberpunk2077.app
+      --include-dlc  with --all, include Phantom Liberty if owned and available
       --credentials  where the Steam sign-in token is kept (default ~/.cyport/steam-credentials.json, mode 0600)
       --sign-out     forget the saved Steam sign-in
     Environment: STEAM_PASSWORD (else asked for), STEAM_GUARD_CODE (else asked for when Steam wants one),
@@ -40,6 +42,7 @@ struct Options {
             case "--user", "-u": o.user = value()
             case "--out", "-o": o.out = URL(fileURLWithPath: (value() as NSString).expandingTildeInPath)
             case "--all": o.scope = .all
+            case "--include-dlc": o.includeDLC = true
             case "--credentials": o.credentials = URL(fileURLWithPath: (value() as NSString).expandingTildeInPath)
             case "--sign-out": o.signOut = true
             case "-h", "--help": print(usage); exit(0)
@@ -47,6 +50,7 @@ struct Options {
             }
             i += 1
         }
+        if o.includeDLC && o.scope != .all { fail("--include-dlc requires --all") }
         return o
     }
 }
@@ -173,7 +177,7 @@ struct CyPortSteam {
             }
 
             say("Looking up Cyberpunk 2077 for Mac on Steam…")
-            let plan = try await steam.plan(scope: o.scope) { say("  " + $0) }
+            let plan = try await steam.plan(scope: o.scope, includeDLC: o.includeDLC) { say("  " + $0) }
             let dl = Downloader(plan: plan, dest: o.out)
             let left = dl.remainingBytes()
             if let free = try? o.out.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,

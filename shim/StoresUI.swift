@@ -69,9 +69,41 @@ struct SteamBuildList: View {
     }
 }
 
+struct SteamDLCSelection: View {
+    let build: SteamStore.MacBuild
+    let isUpdate: Bool
+    let containsDLC: Bool
+    let choose: (Bool) -> Void
+    let back: () -> Void
+    @State private var includeDLC = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            CyHeading(text: "Game content", icon: "square.stack")
+            Text(build.name).font(.subheadline.bold()).foregroundColor(.white)
+            Toggle("Include Phantom Liberty", isOn: $includeDLC).tint(cyberYellow).foregroundColor(.white)
+                .disabled(isUpdate && !containsDLC)
+            Text("Off: base game only. On: include the expansion if your Steam account owns it and it is available for this version.").cyNote()
+            if isUpdate {
+                Text("Updates repair content already installed; they do not add a new expansion or delete existing files.").cyNote()
+            }
+            if isUpdate && containsDLC && !includeDLC {
+                Text("This folder contains Phantom Liberty. Include it to update or repair your existing game.")
+                    .font(.caption).foregroundColor(.orange)
+            }
+            HStack {
+                Button("Back", action: back).buttonStyle(CySecondaryButtonStyle())
+                Spacer()
+                Button("Continue") { choose(includeDLC) }.buttonStyle(CyPrimaryButtonStyle())
+                    .disabled(isUpdate && containsDLC && !includeDLC)
+            }
+        }.cyCard()
+    }
+}
+
 @MainActor
 final class StoreModel: ObservableObject {
-    enum Phase { case choose, versions([SteamStore.MacBuild]), preparing(String), ready, downloading, done(String), failed(String) }
+    enum Phase { case choose, versions([SteamStore.MacBuild]), steamDLC(SteamStore.MacBuild), preparing(String), ready, downloading, done(String), failed(String) }
     enum Destination: Equatable { case phone, folder(URL) }
     let downloadRoot: URL, internalRoot: URL, bookmarkKey: String
     /// Update Cyberpunk: the game folder in use; only the files that differ from what the app's game program needs are downloaded into it
@@ -104,7 +136,19 @@ final class StoreModel: ObservableObject {
         if let u = updateRoot { return u }
         switch destination { case .phone: return downloadRoot; case .folder(let u): return u.appendingPathComponent("Cyberpunk 2077", isDirectory: true) }
     }
-    var resuming: Bool { FileManager.default.fileExists(atPath: gameFolder.appendingPathComponent(".cyport-download.json").path) }
+    var hasJournal: Bool { FileManager.default.fileExists(atPath: gameFolder.appendingPathComponent(".cyport-download.json").path) }
+    var resuming: Bool {
+        guard let plan else { return false }
+        return Downloader(plan: plan, dest: gameFolder).matchingJournal
+    }
+    var containsDLC: Bool {
+        SteamStore.hasExpansionFiles(gameFolder)
+    }
+    var incompatibleDLC: Bool {
+        guard plan?.includesSteamDLC == false else { return false }
+        // Do not replace an old internal DLC install when moving a completed base-only staging folder.
+        return containsDLC || (updateRoot == nil && destination == .phone && SteamStore.hasExpansionFiles(internalRoot))
+    }
 
     // The installer passes the source directly. After installation game.plist holds the same name.
     var installerSource: String?
@@ -116,7 +160,7 @@ final class StoreModel: ObservableObject {
         return source
     }
 
-    func prepare(_ s: StoreKind, selection: SteamStore.MacBuild? = nil) {
+    func prepare(_ s: StoreKind, selection: SteamStore.MacBuild? = nil, includeDLC: Bool? = nil) {
         store = s; plan = nil
         phase = .preparing("Checking your \(s.rawValue) library…")
         task = Task {
@@ -135,7 +179,12 @@ final class StoreModel: ObservableObject {
                         }
                         build = match
                     }
-                    p = try await SteamStore.shared.plan(selection: build, progress: say)
+                    guard let includeDLC else { phase = .steamDLC(build); return }
+                    // Never leave an existing DLC installation partially updated with another base version.
+                    if updateRoot != nil && containsDLC && !includeDLC {
+                        throw StoreError("This folder already contains Phantom Liberty. Select Phantom Liberty to repair or update it; no files were removed.")
+                    }
+                    p = try await SteamStore.shared.plan(selection: build, includeDLC: includeDLC, progress: say)
                 case .gog:
                     if gogBuilds.isEmpty { gogBuilds = try await GOGStore.shared.builds() }
                     // the very build of the app's game program - again each time, since the Update screen can switch version
@@ -181,7 +230,7 @@ final class StoreModel: ObservableObject {
     func usePhone() { UserDefaults.standard.removeObject(forKey: "CyPortDownloadFolder"); destination = .phone; updateSpace() }
 
     func start() {
-        guard let p = plan else { return }
+        guard let p = plan, !incompatibleDLC else { return }
         phase = .downloading; progress = nil
         UIApplication.shared.isIdleTimerDisabled = true
         let dest = gameFolder
@@ -247,8 +296,8 @@ struct StoreView: View {
                     Text(model.updateRoot != nil
                          ? "This CyPort plays Cyberpunk \(GameData.appVersionName). Sign in to GOG or Steam (where you bought it): CyPort checks your game files and downloads only the ones that are missing or from another version. Steam or PC copies work too: the Mac version comes with your purchase."
                          : model.afterDone != nil
-                         ? "Sign in to the store you got the game program from (Steam: the same account). CyPort downloads the Mac version's game data (about 65–90 GB) onto this iPhone. It stays when you install the app with the game program over this one."
-                         : "Sign in to the store where you bought Cyberpunk 2077. CyPort downloads the Mac version's game data (about 90 GB with Phantom Liberty). Your app already contains the game program (Cyberpunk \(GameData.appVersionName)).")
+                         ? "Sign in to the store you got the game program from (Steam: the same account). CyPort downloads the Mac version's game data (about 65 GB for the base game; more if you include the expansion) onto this iPhone. It stays when you install the app with the game program over this one."
+                         : "Sign in to the store where you bought Cyberpunk 2077. CyPort downloads the Mac version's game data (about 65 GB for the base game; more with Phantom Liberty). Your app already contains the game program (Cyberpunk \(GameData.appVersionName)).")
                         .font(.subheadline).foregroundColor(.gray)
                     content
                 }
@@ -282,6 +331,10 @@ struct StoreView: View {
         case .choose: storeList
         case .versions(let builds):
             SteamBuildList(builds: builds, choose: { model.prepare(.steam, selection: $0) }, back: { model.phase = .choose })
+        case .steamDLC(let build):
+            SteamDLCSelection(build: build, isUpdate: model.updateRoot != nil, containsDLC: model.containsDLC,
+                              choose: { model.prepare(.steam, selection: build, includeDLC: $0) },
+                              back: { model.phase = .choose })
         case .preparing(let m): HStack(spacing: 12) { ProgressView(); Text(m).foregroundColor(.white) }
         case .failed(let m):
             Text(m).foregroundColor(.orange)
@@ -352,6 +405,12 @@ struct StoreView: View {
                 Text(model.updateRoot != nil ? "Update to \(GameData.appVersionName): \(p.files.count) file\(p.files.count == 1 ? "" : "s") to download · \(gb(p.totalBytes))"
                                              : "Version: \(p.versionName) · \(p.files.count) files · \(gb(p.totalBytes))")
                     .foregroundColor(.white)
+                if let dlc = p.includesSteamDLC {
+                    Text(dlc ? "Base game + Phantom Liberty" : "Base game only")
+                        .font(.subheadline).foregroundColor(cyberYellow)
+                    Text("File sizes and progress show unpacked game data, not compressed network transfer.")
+                        .font(.caption).foregroundColor(.gray)
+                }
                 if model.updateRoot == nil { versionNote(s, p) }
                 if let root = model.updateRoot, GameData.isWindowsCopy(root) || FileManager.default.fileExists(atPath: root.appendingPathComponent("archive/pc").path) {
                     Text("This folder also has the Windows version's files (archive/pc, bin). The Mac game doesn't use them.")
@@ -375,6 +434,13 @@ struct StoreView: View {
                     }
                 }.tint(cyberYellow)
                 }
+                if model.incompatibleDLC {
+                    Text("The download or installed folder contains Phantom Liberty files. Choose a separate empty folder or go back and include Phantom Liberty. Existing files will not be removed automatically.")
+                        .font(.caption).foregroundColor(.orange)
+                } else if model.hasJournal && !model.resuming {
+                    Text("The previous download used a different plan. Matching progress cannot be trusted; selected files may need to download again. Other files are not automatically removed.")
+                        .font(.caption).foregroundColor(.orange)
+                }
                 Text("\(model.resuming ? "Continues the earlier download · " : "")Needs \(gb(model.needBytes)) · \(gb(model.freeBytes)) free")
                     .font(.caption).foregroundColor(model.needBytes > model.freeBytes ? .orange : .gray)
                 Text("You can leave the app: the download keeps going in Picture in Picture. If it stops, it continues from where it was.")
@@ -384,7 +450,7 @@ struct StoreView: View {
                     Spacer()
                     Button(model.resuming ? "Continue" : model.updateRoot != nil ? "Update" : "Download") { model.start() }
                         .buttonStyle(CyPrimaryButtonStyle())
-                        .disabled(model.needBytes > model.freeBytes)
+                        .disabled(model.needBytes > model.freeBytes || model.incompatibleDLC)
                 }
             }
         }

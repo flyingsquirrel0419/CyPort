@@ -256,6 +256,7 @@ struct DLPlan {
     /// symbolic links in the download (path -> target), relative to the game folder; the app never needs them, the Mac
     /// download tool (tools/steam_download) creates them inside Cyberpunk2077.app
     var links: [String: String] = [:]
+    var includesSteamDLC: Bool? = nil   // nil for non-Steam plans
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 }
 
@@ -344,6 +345,7 @@ final class Downloader: @unchecked Sendable {
     let minParallel = 8, maxParallel = 64
     var aheadLimit = 256 << 20
     private let journalURL: URL
+    let matchingJournal: Bool
     private var journal: [String: Int64] = [:]           // path -> bytes known good (complete files: their size)
     private let lock = NSLock()
 
@@ -352,8 +354,8 @@ final class Downloader: @unchecked Sendable {
         journalURL = dest.appendingPathComponent(".cyport-download.json")
         if let d = try? Data(contentsOf: journalURL), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
            (j["version"] as? String) == plan.version, let files = j["files"] as? [String: NSNumber] {
-            journal = files.mapValues { $0.int64Value }
-        }
+            journal = files.mapValues { $0.int64Value }; matchingJournal = true
+        } else { matchingJournal = false }
     }
     private func setJournal(_ p: String, _ n: Int64) { lock.lock(); journal[p] = n; lock.unlock() }
     private func saveJournal() {
@@ -1139,7 +1141,30 @@ final class SteamStore: @unchecked Sendable {
 
     /// the whole download: every owned Mac depot's files, chunk by chunk (`scope`: the app takes only the data
     /// folders, the Mac download tool also the arm64 program, Cyberpunk2077.app)
-    func plan(scope: GameFiles.Scope = .data, selection: MacBuild? = nil, progress: @escaping (String) -> Void) async throws -> DLPlan {
+    // A depot from Phantom Liberty's own app belongs to the DLC even if its metadata lacks dlcappid.
+    static func isDLC(_ d: Depot) -> Bool { d.dlc != nil || d.app == Game.steamPhantomLiberty }
+    static func hasExpansionFiles(_ root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("archive/Mac/ep1").path)
+    }
+    static func selectedDepots(_ base: [Depot], includeDLC: Bool, additional: [Depot] = []) -> [Depot] {
+        if !includeDLC { return base.filter { !isDLC($0) } }
+        var seen = Set<UInt32>()
+        return (base + additional).filter { seen.insert($0.id).inserted }
+    }
+    static func resumeVersion(build: MacBuild, scope: GameFiles.Scope, available: [Depot]) -> String {
+        // Different selection, ownership, or manifest IDs may change the bytes at an overlapping path.
+        let manifests = available.map { "\($0.id)-\($0.gid)" }.joined(separator: "_")
+        return "steam-\(build.id)-\(scope)-\(available.contains(where: isDLC) ? "dlc" : "base")-\(manifests)"
+    }
+    static func validateDepotAccess(_ available: [Depot], includeDLC: Bool) throws {
+        guard available.contains(where: { !isDLC($0) }) else {
+            throw StoreError("This Steam account doesn't own Cyberpunk 2077 (Steam refused the download key).")
+        }
+        if includeDLC && !available.contains(where: isDLC) {
+            throw StoreError("Phantom Liberty is not owned or available for this Steam build. Go back and choose the base game only.")
+        }
+    }
+    func plan(scope: GameFiles.Scope = .data, selection: MacBuild? = nil, includeDLC: Bool = false, progress: @escaping (String) -> Void) async throws -> DLPlan {
         let selected: MacBuild
         if let selection { selected = selection }
         else {
@@ -1148,25 +1173,27 @@ final class SteamStore: @unchecked Sendable {
             }
             selected = current
         }
-        let branch = selected.branch, build = selected.id
-        var depots = selected.depots
-        // Phantom Liberty's Mac files are depots of the DLC's own app (2138330), not of the game's: without asking for it
-        // the download had only the base game (issue #33). Not owned / not listed: base game only, as before.
-        do {
-            let info = try await appInfo(Game.steamPhantomLiberty)
-            guard let entries = info["depots"] else { throw StoreError("No DLC depots") }
-            let dlc = try Self.macDepots(entries, app: Game.steamPhantomLiberty, branch: branch)
-            let have = Set(depots.map(\.id)); depots += dlc.filter { !have.contains($0.id) }
-        } catch {
-            try Task.checkCancellation()
-            storeLog("steam: Phantom Liberty depots not listed (\(error.localizedDescription)) - base game only")
+        let branch = selected.branch
+        var additional: [Depot] = []
+        // Only request the DLC's separate app when the user explicitly asks for Phantom Liberty.
+        if includeDLC {
+            do {
+                let info = try await appInfo(Game.steamPhantomLiberty)
+                if let entries = info["depots"] {
+                    additional = try Self.macDepots(entries, app: Game.steamPhantomLiberty, branch: branch)
+                }
+            } catch {
+                try Task.checkCancellation()
+                storeLog("steam: Phantom Liberty lookup unavailable (\(error.localizedDescription))")
+            }
         }
+        let depots = Self.selectedDepots(selected.depots, includeDLC: includeDLC, additional: additional)
         let servers = try await servers()
         storeLog("steam: \(servers.count) download servers")
         struct ChunkRef { let depot: UInt32; let sha: Data; let crc: UInt32; let size: Int; let csize: Int }
         var chunks: [ChunkRef] = [], index: [Data: Int] = [:], files: [DLFile] = [], keys: [UInt32: Data] = [:]
         var links: [(path: String, target: String)] = []
-        var ownedAny = false
+        var available: [Depot] = []
         for d in depots {
             progress("Reading Steam depot \(d.id)…")
             var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(d.app))
@@ -1174,7 +1201,7 @@ final class SteamStore: @unchecked Sendable {
             guard (kr.i32(1) ?? 2) == 1, let key = kr.data(3), key.count == 32 else {
                 storeLog("steam: depot \(d.id) not available to this account (result \(kr.i32(1) ?? 2))"); continue
             }
-            keys[d.id] = key; if d.dlc == nil { ownedAny = true }
+            keys[d.id] = key; available.append(d)
             var cb = PBWriter(); cb.u(1, UInt64(d.app)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, branch)
             let code = try await cm.service("ContentServerDirectory.GetManifestRequestCode#1", cb, authed: true).u(1) ?? 0
             var manifest: Data?
@@ -1201,12 +1228,12 @@ final class SteamStore: @unchecked Sendable {
                                     checks: f.chunks.map { DLCheck(offset: Int64($0.offset), size: $0.size, hash: $0.sha.hex, sha1: true) }))
             }
         }
-        guard ownedAny else { throw StoreError("This Steam account doesn't own Cyberpunk 2077 (Steam refused the download key).") }
+        try Self.validateDepotAccess(available, includeDLC: includeDLC)
         let picked = try GameFiles.pick(files, scope: scope)
         let pickedLinks = GameFiles.pickLinks(links, files: files, scope: scope)
         let refs = chunks, ks = keys, hosts = servers.map(\.host)
         let pool = HostPool(hosts)
-        return DLPlan(files: picked, chunkCount: refs.count, version: scope == .data ? "steam-\(build)" : "steam-\(build)-\(scope)", versionName: selected.name, fetch: { i in
+        return DLPlan(files: picked, chunkCount: refs.count, version: Self.resumeVersion(build: selected, scope: scope, available: available), versionName: selected.name, fetch: { i in
             let c = refs[i]; var last: Error = StoreError("chunk")
             for attempt in 0..<6 {
                 let host = pool.take()
@@ -1229,7 +1256,7 @@ final class SteamStore: @unchecked Sendable {
                 if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000) }
             }
             throw last
-        }, links: pickedLinks)
+        }, links: pickedLinks, includesSteamDLC: available.contains(where: Self.isDLC))
     }
 
     struct MFile { let path: String; let size: Int64; let chunks: [(sha: Data, crc: UInt32, offset: UInt64, size: Int, csize: Int)]; var link: String? = nil }
