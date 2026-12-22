@@ -115,6 +115,10 @@ struct StoreDownloadTests {
         checkAdaptiveWindow()
         try await checkOrderedPrefetch(tmp.appendingPathComponent("prefetch"))
         try await checkRefillPause(tmp.appendingPathComponent("refillPause"))
+        try await checkManyFiles(tmp.appendingPathComponent("manyFiles"))
+        try await checkNotificationLoss(tmp.appendingPathComponent("notificationLoss"))
+        try await checkLostNotificationPause(tmp.appendingPathComponent("lostPause"))
+        try await checkFetchErrorAndResume(tmp.appendingPathComponent("fetchError"))
         try await checkPause(tmp.appendingPathComponent("download"))
         print("Store download tests passed")
     }
@@ -279,6 +283,95 @@ struct StoreDownloadTests {
         try await Downloader(plan: plan, dest: root).run(progress: { _ in })
         let output = try Data(contentsOf: root.appendingPathComponent("fixture"))
         precondition(output == Data([0, 1, 2, 3, 4]))
+    }
+
+    // Model the program-only path: small/empty files, shared chunks, rapid notifications,
+    // a window that repeatedly drains to zero, and different request/byte limits.
+    static func checkManyFiles(_ root: URL) async throws {
+        for run in 0..<24 {
+            let dir = root.appendingPathComponent("\(run)")
+            var files: [DLFile] = [], expected: [Data] = []
+            for i in 0..<12 {
+                let count = (i + run) % 5
+                let chunks = (0..<count).map { (i * 7 + $0 * 3 + run) % 19 }
+                files.append(DLFile(path: "nested/file-\(i)", size: Int64(count * 2),
+                                    parts: chunks.map { DLPart(chunk: $0, offset: 0, length: 2) }))
+                expected.append(Data(chunks.flatMap { [UInt8($0), UInt8($0)] }))
+            }
+            let plan = DLPlan(files: files, chunkCount: 19, version: "fixture", versionName: "fixture") { i in
+                if (i + run) % 3 == 0 { await Task.yield() }
+                return Data([UInt8(i), UInt8(i)])
+            }
+            let download = Downloader(plan: plan, dest: dir)
+            download.parallel = 1 + run % 4; download.aheadLimit = 1 + run % 11
+            try await download.run(progress: { _ in })
+            for (i, file) in files.enumerated() {
+                let got = try Data(contentsOf: dir.appendingPathComponent(file.path))
+                precondition(got == expected[i], "Ordered multi-file bytes must match")
+            }
+        }
+        print("24 rapid 12-file plans passed, including empty files and drained windows")
+    }
+
+    static func checkNotificationLoss(_ root: URL) async throws {
+        let probe = OrderedFetchProbe(blocked: [])
+        let sequence = [0, 1, 1, 2, 3, 4, 0, 5]
+        let downloader = Downloader(plan: fixturePlan(sequence, probe: probe), dest: root, makeCompletionChannel: {
+            let channel = DownloadCompletionChannel(); channel.notifier.finish(); return channel
+        })
+        downloader.parallel = 2; downloader.aheadLimit = 4
+        try await downloader.run(progress: { _ in })
+        let got = try Data(contentsOf: root.appendingPathComponent("fixture"))
+        precondition(got == Data(sequence.map(UInt8.init)))
+        let requested = await probe.started
+        precondition(requested.count == 6 && Set(requested).count == 6, "Recover known results instead of duplicating fetches")
+        print("Forced notification termination recovered exactly once per unique chunk")
+    }
+
+    static func checkLostNotificationPause(_ root: URL) async throws {
+        let probe = OrderedFetchProbe(blocked: [0, 1])
+        let downloader = Downloader(plan: fixturePlan([0, 1, 2], probe: probe), dest: root, makeCompletionChannel: {
+            let channel = DownloadCompletionChannel(); channel.notifier.finish(); return channel
+        })
+        downloader.parallel = 2; downloader.aheadLimit = 3
+        let running = Task { try await downloader.run(progress: { _ in }) }
+        defer { running.cancel() }
+        for _ in 0..<250 {
+            if await probe.started.count == 2 { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let started = await probe.started
+        precondition(Set(started) == [0, 1])
+        running.cancel()
+        do { try await running.value; preconditionFailure("Expected cancellation") }
+        catch is CancellationError {}
+        let cancelled = await probe.cancelled
+        precondition(cancelled == [0, 1], "Cancel both handles in fallback path")
+    }
+
+    static func checkFetchErrorAndResume(_ root: URL) async throws {
+        let files = [
+            DLFile(path: "first", size: 1, parts: [DLPart(chunk: 0, offset: 0, length: 1)]),
+            DLFile(path: "second", size: 1, parts: [DLPart(chunk: 1, offset: 0, length: 1)])
+        ]
+        var plan = DLPlan(files: files, chunkCount: 2, version: "resume-real-error", versionName: "fixture") { i in
+            if i == 1 { throw StoreError("expected synthetic fetch failure") }
+            return Data([UInt8(i)])
+        }
+        do {
+            try await Downloader(plan: plan, dest: root).run(progress: { _ in })
+            preconditionFailure("Expected genuine fetch error")
+        } catch let e as StoreError { precondition(e.message == "expected synthetic fetch failure") }
+        let first = try Data(contentsOf: root.appendingPathComponent("first"))
+        precondition(first == Data([0]))
+        precondition(Downloader(plan: plan, dest: root).remainingBytes() == 1, "Completed file is journaled")
+        plan.fetch = { i in
+            precondition(i == 1, "Do not refetch journaled file")
+            return Data([UInt8(i)])
+        }
+        try await Downloader(plan: plan, dest: root).run(progress: { _ in })
+        let second = try Data(contentsOf: root.appendingPathComponent("second"))
+        precondition(second == Data([1]))
     }
 
     static func checkPause(_ root: URL) async throws {

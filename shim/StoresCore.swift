@@ -327,12 +327,27 @@ enum GameFiles {
 
 // MARK: - downloader (resumable; one file at a time, chunks fetched ahead in parallel, written in order)
 
+// One stream for the lifetime of a download, including windows which have no active requests.
+// The initializer is also injectable by the offline tests to exercise notification loss.
+struct DownloadCompletionChannel {
+    typealias ChunkResult = Result<Data, Error>
+    typealias Completion = (Int, ChunkResult)
+    let stream: AsyncStream<Completion>
+    let notifier: AsyncStream<Completion>.Continuation
+    init() {
+        var sink: AsyncStream<Completion>.Continuation!
+        stream = AsyncStream<Completion> { sink = $0 }
+        notifier = sink!
+    }
+}
+
 final class Downloader: @unchecked Sendable {
     struct Progress { var done: Int64; var total: Int64; var bytesPerSecond: Double; var secondsLeft: Double; var file: String }
     private var liveDone: Int64 = 0, liveFile = ""
     private func setLive(_ d: Int64, _ f: String?) { lock.lock(); liveDone = d; if let f { liveFile = f }; lock.unlock() }
     private func live() -> (Int64, String) { lock.lock(); defer { lock.unlock() }; return (liveDone, liveFile) }
     let plan: DLPlan, dest: URL
+    private let makeCompletionChannel: () -> DownloadCompletionChannel
     /// how far ahead of the file being written chunks are fetched: up to this many requests, up to this many bytes
     /// (a slow chunk then doesn't drain the pipe - the others keep coming; was 8 chunks, too few for fast lines)
     /// requests at once: tuned while it runs (see `tune`). Steam's caches took 3-20 s per 1 MB chunk of the Mac game
@@ -349,8 +364,8 @@ final class Downloader: @unchecked Sendable {
     private var journal: [String: Int64] = [:]           // path -> bytes known good (complete files: their size)
     private let lock = NSLock()
 
-    init(plan: DLPlan, dest: URL) {
-        self.plan = plan; self.dest = dest
+    init(plan: DLPlan, dest: URL, makeCompletionChannel: @escaping () -> DownloadCompletionChannel = { DownloadCompletionChannel() }) {
+        self.plan = plan; self.dest = dest; self.makeCompletionChannel = makeCompletionChannel
         journalURL = dest.appendingPathComponent(".cyport-download.json")
         if let d = try? Data(contentsOf: journalURL), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
            (j["version"] as? String) == plan.version, let files = j["files"] as? [String: NSNumber] {
@@ -387,22 +402,47 @@ final class Downloader: @unchecked Sendable {
         // reference counts: a chunk used by several parts is kept until its last use
         var uses = [Int](repeating: 0, count: plan.chunkCount)
         for s in starts { for p in plan.files[s.file].parts[s.part...] { uses[p.chunk] += 1 } }
-        // The writer stays ordered, but completions can arrive in any order. Refill request slots
-        // as other chunks finish rather than waiting for the oldest network request.
-        try await withThrowingTaskGroup(of: (Int, Result<Data, Error>).self) { group in
-        defer { group.cancelAll() }
-        var cache: [Int: Data] = [:], inflight = Set<Int>(), completed: [Int: Result<Data, Error>] = [:]
+        // A lifetime-scoped completion stream stays open across an empty request window.
+        // Unlike a repeatedly drained TaskGroup, each admitted request also has a known result
+        // handle. The ordered writer can wait for any completion and refill the bounded window.
+        typealias ChunkResult = DownloadCompletionChannel.ChunkResult
+        let channel = makeCompletionChannel()
+        let notifier = channel.notifier
+        var events = channel.stream.makeAsyncIterator()
+        var streamEnded = false
+        var cache: [Int: Data] = [:], inflight: [Int: Task<ChunkResult, Never>] = [:], completed: [Int: ChunkResult] = [:]
         let fetch = plan.fetch
         var queue: [(file: Int, part: Int)] = []
         for s in starts { for p in s.part..<plan.files[s.file].parts.count { queue.append((s.file, p)) } }
         var ahead = 0
         var aheadBytes = 0
         func start(_ c: Int) {
-            guard !inflight.contains(c), completed[c] == nil else { return }
-            inflight.insert(c)
-            group.addTask {
-                do { return (c, .success(try await fetch(c))) }
-                catch { return (c, .failure(error)) }
+            guard inflight[c] == nil, completed[c] == nil else { return }
+            inflight[c] = Task {
+                let result: ChunkResult
+                do { result = .success(try await fetch(c)) }
+                catch { result = .failure(error) }
+                notifier.yield((c, result))
+                return result
+            }
+        }
+        // Cleanup joins cancelled requests, including tasks refilled while the head was blocked.
+        // This keeps Pause/error semantics and prevents old requests leaking into a future resume.
+        func cleanup() async {
+            notifier.finish()
+            let tasks = Array(inflight.values)
+            inflight.removeAll()
+            for task in tasks { task.cancel() }
+            for task in tasks { _ = await task.value }
+        }
+        func awaitKnown(_ task: Task<ChunkResult, Never>) async -> ChunkResult {
+            // Task.value does not propagate cancellation to unstructured children automatically.
+            let siblings = Array(inflight.values)
+            return await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+                for sibling in siblings { sibling.cancel() }
             }
         }
         func pump() {
@@ -411,10 +451,11 @@ final class Downloader: @unchecked Sendable {
                 // A single unusually large part is permitted so a small window never deadlocks.
                 guard aheadBytes == 0 || pa.length <= aheadLimit - aheadBytes else { break }
                 ahead += 1; aheadBytes += pa.length
-                if cache[c] != nil || inflight.contains(c) || completed[c] != nil { continue }
+                if cache[c] != nil || inflight[c] != nil || completed[c] != nil { continue }
                 start(c)
             }
         }
+        do {
         var lastSave = Date()
         setLive(done, nil)
         // the screen: 4 updates a second; speed = network bytes over the last 3 s, time left from that speed
@@ -479,19 +520,43 @@ final class Downloader: @unchecked Sendable {
             else {
                 let w0 = CFAbsoluteTimeGetCurrent()
                 // An evicted shared chunk may need fetching again even if its queue entry was
-                // previously admitted. Reserve a slot if needed; this does not increase the cap.
+                // previously admitted. Refill as completions arrive; no duplicate in-flight fetches.
                 while completed[part.chunk] == nil {
                     try Task.checkCancellation()
-                    if inflight.count < parallel && !inflight.contains(part.chunk) { start(part.chunk) }
-                    guard let (chunk, result) = try await group.next() else {
-                        throw StoreError("No request available for the next download chunk")
+                    if inflight.count < parallel && inflight[part.chunk] == nil { start(part.chunk) }
+                    // A waiter with no admitted requests cannot receive a notification. This is
+                    // safe even for a pathological empty window: fetch exactly the missing head.
+                    if inflight.isEmpty {
+                        completed[part.chunk] = .success(try await fetch(part.chunk))
+                        continue
                     }
-                    inflight.remove(chunk)
-                    completed[chunk] = result
+                    if !streamEnded {
+                        if let (chunk, result) = await events.next() {
+                            // Each request emits exactly once. Ignore an event only if no current
+                            // handle owns it (for example after an unexpected stream termination).
+                            if inflight.removeValue(forKey: chunk) != nil { completed[chunk] = result }
+                        } else {
+                            try Task.checkCancellation()
+                            streamEnded = true
+                            storeLog("download: completion stream ended unexpectedly; recovering from request handles")
+                        }
+                    }
+                    if streamEnded && completed[part.chunk] == nil {
+                        // A completion stream ending is not a network failure. Await the known
+                        // head handle, or retire an admitted request to make room, preserving
+                        // all downloaded results. If genuinely unscheduled, fetch the head directly.
+                        if let task = inflight.removeValue(forKey: part.chunk) {
+                            completed[part.chunk] = await awaitKnown(task)
+                        } else if let chunk = inflight.keys.first, let task = inflight.removeValue(forKey: chunk) {
+                            completed[chunk] = await awaitKnown(task)
+                        } else {
+                            completed[part.chunk] = .success(try await fetch(part.chunk))
+                        }
+                    }
                     try Task.checkCancellation()
                     tune()
                     // Reserve a free request slot for the head if its decoded cache was evicted.
-                    if completed[part.chunk] == nil && !inflight.contains(part.chunk) {
+                    if completed[part.chunk] == nil && inflight[part.chunk] == nil {
                         if inflight.count < parallel { start(part.chunk) }
                     }
                     pump()
@@ -526,10 +591,13 @@ final class Downloader: @unchecked Sendable {
         }
         try Task.checkCancellation()
         try? fm.removeItem(at: journalURL)
-        group.cancelAll()
+        await cleanup()
         ticker.cancel()
         progress(Progress(done: total, total: total, bytesPerSecond: 0, secondsLeft: 0, file: ""))
         storeLog("download complete")
+        } catch {
+            await cleanup()
+            throw error
         }
     }
 }
