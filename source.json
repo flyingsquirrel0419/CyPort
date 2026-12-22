@@ -13,6 +13,16 @@
       "versions": [
         {
           "version": "2.3.1",
+          "buildVersion": "5314033",
+          "date": "2026-12-22T09:14:54Z",
+          "localizedDescription": "v1.8-fork.8 — Fixes the fork.7 download completion-dispatch regression while retaining bounded prefetch and DLC selection. Finish active downloads before updating.",
+          "downloadURL": "https://github.com/flyingsquirrel0419/CyPort/releases/download/v1.8-fork.8/CyPort-unsigned.ipa",
+          "size": 4078182,
+          "minOSVersion": "18.0",
+          "sha256": "23dd8f4a1550bf0a5765ac54446dc60215ed49e2b9abee1795253ca7874c7a5b"
+        },
+        {
+          "version": "2.3.1",
           "buildVersion": "5314032",
           "date": "2026-12-22T08:57:43Z",
           "localizedDescription": "v1.8-fork.7 — Keeps bounded download prefetch active during stalled ordered writes. Finish downloads in progress before updating.",
