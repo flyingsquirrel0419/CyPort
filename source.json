@@ -13,6 +13,16 @@
       "versions": [
         {
           "version": "2.3.1",
+          "buildVersion": "5314031",
+          "date": "2026-12-22T08:10:17Z",
+          "localizedDescription": "v1.8-fork.6 — Choose whether to download Phantom Liberty from Steam. Base game only is the default; owned DLC is optional. Resume records distinguish content selection. Finish in-progress downloads before updating.",
+          "downloadURL": "https://github.com/flyingsquirrel0419/CyPort/releases/download/v1.8-fork.6/CyPort-unsigned.ipa",
+          "size": 4034199,
+          "minOSVersion": "18.0",
+          "sha256": "9e606c120aeb7433445191eb6773986e32250a5101fc4d91b4414400a5a17903"
+        },
+        {
+          "version": "2.3.1",
           "buildVersion": "5314030",
           "date": "2026-12-20T13:53:01Z",
           "localizedDescription": "v1.8-fork.5 — Steam Mac versions show estimated full base-game download sizes. DLC is excluded; Steam may not list the size for some builds.",
