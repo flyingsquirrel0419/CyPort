@@ -387,25 +387,32 @@ final class Downloader: @unchecked Sendable {
         // reference counts: a chunk used by several parts is kept until its last use
         var uses = [Int](repeating: 0, count: plan.chunkCount)
         for s in starts { for p in plan.files[s.file].parts[s.part...] { uses[p.chunk] += 1 } }
-        var cache: [Int: Data] = [:], inflight: [Int: Task<Data, Error>] = [:]
-        defer { for task in inflight.values { task.cancel() } }
+        // The writer stays ordered, but completions can arrive in any order. Refill request slots
+        // as other chunks finish rather than waiting for the oldest network request.
+        try await withThrowingTaskGroup(of: (Int, Result<Data, Error>).self) { group in
+        defer { group.cancelAll() }
+        var cache: [Int: Data] = [:], inflight = Set<Int>(), completed: [Int: Result<Data, Error>] = [:]
         let fetch = plan.fetch
-        // the queue of parts still to write, in order
         var queue: [(file: Int, part: Int)] = []
         for s in starts { for p in s.part..<plan.files[s.file].parts.count { queue.append((s.file, p)) } }
-        var ahead = 0                                       // next queue index to start fetching
-        var aheadBytes = 0                                  // bytes of the parts in queue[qi..<ahead]
-        let onNet = Gauge()                                 // requests on the network now (not ones that arrived)
-        func start(_ c: Int) -> Task<Data, Error> {
-            onNet.add(1)
-            return Task { defer { onNet.add(-1) }; return try await fetch(c) }
+        var ahead = 0
+        var aheadBytes = 0
+        func start(_ c: Int) {
+            guard !inflight.contains(c), completed[c] == nil else { return }
+            inflight.insert(c)
+            group.addTask {
+                do { return (c, .success(try await fetch(c))) }
+                catch { return (c, .failure(error)) }
+            }
         }
         func pump() {
-            while ahead < queue.count && onNet.value < parallel && aheadBytes < aheadLimit {
+            while ahead < queue.count && inflight.count < parallel {
                 let pa = plan.files[queue[ahead].file].parts[queue[ahead].part], c = pa.chunk
+                // A single unusually large part is permitted so a small window never deadlocks.
+                guard aheadBytes == 0 || pa.length <= aheadLimit - aheadBytes else { break }
                 ahead += 1; aheadBytes += pa.length
-                if cache[c] != nil || inflight[c] != nil { continue }
-                inflight[c] = start(c)
+                if cache[c] != nil || inflight.contains(c) || completed[c] != nil { continue }
+                start(c)
             }
         }
         var lastSave = Date()
@@ -430,19 +437,21 @@ final class Downloader: @unchecked Sendable {
         defer { try? current?.close() }
         var qi = 0
         var waited = 0.0, statFrom = CFAbsoluteTimeGetCurrent(), statDone = done      // for the log: network or disk?
-        // hill climbing on the network rate every 15 s: keep going the way that made it faster, turn round otherwise
-        var tuneAt = CFAbsoluteTimeGetCurrent(), tuneNet = NetMeter.shared.snapshot.total, lastRate = 0.0, dir = 1
+        var tuneAt = CFAbsoluteTimeGetCurrent(), tuneNet = NetMeter.shared.snapshot.total
+        var tuner = AdaptiveDownloadWindow()
         func tune() {
             let now = CFAbsoluteTimeGetCurrent()
             guard now - tuneAt >= 15 else { return }
             let net = NetMeter.shared.snapshot.total
             let rate = Double(net - tuneNet) / (now - tuneAt)
-            if lastRate > 0 && rate < lastRate * 1.05 { dir = -dir }
+            // Do not tune on the tail or when the byte window is full behind a stalled writer.
+            let canMeasure = ahead < queue.count && inflight.count >= parallel / 2 && aheadBytes < aheadLimit
             let was = parallel
-            parallel = min(maxParallel, max(minParallel, parallel + dir * 8))
+            if canMeasure { parallel = tuner.observe(rate: rate, current: parallel, min: minParallel, max: maxParallel) }
+            else { tuner.reset() }
             storeLog(String(format: "download: %.2f MB/s from the network with %d requests at once -> %d",
                             rate / 1e6, was, parallel))
-            lastRate = rate; tuneAt = now; tuneNet = net
+            tuneAt = now; tuneNet = net
         }
         // files that already finished (or are empty) still need to exist
         for s in starts where plan.files[s.file].parts.isEmpty || s.part == plan.files[s.file].parts.count {
@@ -469,20 +478,26 @@ final class Downloader: @unchecked Sendable {
             if let d = cache[part.chunk] { data = d }
             else {
                 let w0 = CFAbsoluteTimeGetCurrent()
-                let t = inflight[part.chunk] ?? start(part.chunk)
-                inflight[part.chunk] = nil
-                let prefetched = Array(inflight.values)
-                do {
-                    data = try await withTaskCancellationHandler {
-                        try await t.value
-                    } onCancel: {
-                        t.cancel()
-                        for task in prefetched { task.cancel() }
+                // An evicted shared chunk may need fetching again even if its queue entry was
+                // previously admitted. Reserve a slot if needed; this does not increase the cap.
+                while completed[part.chunk] == nil {
+                    try Task.checkCancellation()
+                    if inflight.count < parallel && !inflight.contains(part.chunk) { start(part.chunk) }
+                    guard let (chunk, result) = try await group.next() else {
+                        throw StoreError("No request available for the next download chunk")
                     }
-                } catch {
-                    try Task.checkCancellation() // URLSession may surface URLError.cancelled instead
-                    throw error
+                    inflight.remove(chunk)
+                    completed[chunk] = result
+                    try Task.checkCancellation()
+                    tune()
+                    // Reserve a free request slot for the head if its decoded cache was evicted.
+                    if completed[part.chunk] == nil && !inflight.contains(part.chunk) {
+                        if inflight.count < parallel { start(part.chunk) }
+                    }
+                    pump()
                 }
+                do { data = try completed.removeValue(forKey: part.chunk)!.get() }
+                catch { try Task.checkCancellation(); throw error }
                 waited += CFAbsoluteTimeGetCurrent() - w0
             }
             try Task.checkCancellation()
@@ -503,7 +518,7 @@ final class Downloader: @unchecked Sendable {
             let tn = CFAbsoluteTimeGetCurrent()
             if tn - statFrom > 20 {
                 storeLog(String(format: "download: %.2f MB/s written, %.0f%% of the time waiting for the network, %d requests on the network, %d chunks arrived early, %.0f MB ahead",
-                                Double(done - statDone) / (tn - statFrom) / 1e6, waited / (tn - statFrom) * 100, onNet.value, inflight.count, Double(aheadBytes) / 1e6))
+                                Double(done - statDone) / (tn - statFrom) / 1e6, waited / (tn - statFrom) * 100, inflight.count, completed.count, Double(aheadBytes) / 1e6))
                 statFrom = tn; statDone = done; waited = 0
             }
             // keep the decoded-chunk cache bounded (Epic chunks can be shared between far-apart files)
@@ -511,18 +526,53 @@ final class Downloader: @unchecked Sendable {
         }
         try Task.checkCancellation()
         try? fm.removeItem(at: journalURL)
-        for t in inflight.values { t.cancel() }
+        group.cancelAll()
         ticker.cancel()
         progress(Progress(done: total, total: total, bytesPerSecond: 0, secondsLeft: 0, file: ""))
         storeLog("download complete")
+        }
     }
 }
 
 
-final class Gauge: @unchecked Sendable {
-    private var n = 0; private let l = NSLock()
-    func add(_ d: Int) { l.lock(); n += d; l.unlock() }
-    var value: Int { l.lock(); defer { l.unlock() }; return n }
+// Probe slowly and compare against the pre-change rate rather than flipping on every flat sample.
+// Measurements taken with a capped ahead-window or a drain at the end are discarded by the caller.
+struct AdaptiveDownloadWindow {
+    private var baseline = 0.0
+    private var direction = 1
+    private var trial: Int?
+    private var samples: [Double] = []
+    private var stable = 0
+
+    mutating func reset() { baseline = 0; trial = nil; samples.removeAll(); stable = 0 }
+
+    mutating func observe(rate: Double, current: Int, min lower: Int, max upper: Int) -> Int {
+        guard rate > 0 else { reset(); return current }
+        samples.append(rate)
+        guard samples.count >= 2 else { return current }
+        let measured = samples.reduce(0, +) / Double(samples.count)
+        samples.removeAll(keepingCapacity: true)
+        if let previous = trial {
+            trial = nil
+            if measured < baseline * 0.85 {
+                direction = -direction; stable = 0
+                return previous
+            }
+            if measured < baseline * 1.10 {
+                // Flat throughput is not evidence of benefit from higher concurrency.
+                direction = -direction; stable = 0
+                return Swift.min(previous, current)
+            }
+            baseline = measured; stable = 0
+        } else {
+            baseline = measured; stable += 1
+            guard stable >= 2 else { return current }
+        }
+        let next = Swift.max(lower, Swift.min(upper, current + direction * 4))
+        guard next != current else { direction = -direction; stable = 0; return current }
+        trial = current; stable = 0
+        return next
+    }
 }
 
 // MARK: - minimal protobuf (Steam)
@@ -1344,7 +1394,11 @@ final class HostPool: @unchecked Sendable {
         l.lock(); defer { l.unlock() }
         let now = CFAbsoluteTimeGetCurrent()
         var best = -1
+        let trainedBest = hs.filter { $0.ok >= 3 && $0.outUntil <= now && $0.recent > 0 }.map(\.recent).min()
         for i in hs.indices where hs[i].outUntil <= now {
+            // Keep at most one request probing a host much slower than a trained healthy alternative.
+            // A slow server can recover; don't blacklist it merely for latency.
+            if let trainedBest, hs[i].ok >= 3, hs[i].recent > trainedBest * 2.5, hs[i].running >= 1 { continue }
             // soonest expected answer wins; on a tie the server Steam ranked higher (earlier) wins
             if best < 0 || hs[i].cost < hs[best].cost { best = i }
         }

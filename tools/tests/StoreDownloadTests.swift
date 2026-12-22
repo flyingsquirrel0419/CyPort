@@ -16,6 +16,29 @@ private actor FetchProbe {
     }
 }
 
+// The first chunk is deliberately gated while later chunks complete. No network or wall-clock
+// throughput assumptions: the test controls release order and observes the scheduling invariant.
+private actor OrderedFetchProbe {
+    private(set) var started: [Int] = []
+    private(set) var active = 0
+    private(set) var peak = 0
+    private(set) var cancelled = Set<Int>()
+    private var headReleased = false
+    let blocked: Set<Int>
+    init(blocked: Set<Int> = [0]) { self.blocked = blocked }
+    func releaseHead() { headReleased = true }
+    func fetch(_ index: Int) async throws -> Data {
+        started.append(index); active += 1; peak = max(peak, active)
+        defer { active -= 1 }
+        do {
+            while blocked.contains(index) && !headReleased {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return Data([UInt8(index)])
+        } catch { cancelled.insert(index); throw URLError(.cancelled) }
+    }
+}
+
 @main
 struct StoreDownloadTests {
     static func checkSteamBuilds() throws {
@@ -88,6 +111,10 @@ struct StoreDownloadTests {
         defer { try? fm.removeItem(at: tmp) }
         try checkResumeScope(tmp.appendingPathComponent("scope"))
         try await checkUpdate(tmp)
+        try checkHostSelection()
+        checkAdaptiveWindow()
+        try await checkOrderedPrefetch(tmp.appendingPathComponent("prefetch"))
+        try await checkRefillPause(tmp.appendingPathComponent("refillPause"))
         try await checkPause(tmp.appendingPathComponent("download"))
         print("Store download tests passed")
     }
@@ -160,6 +187,98 @@ struct StoreDownloadTests {
         precondition(expansionRepair == [ep1path])
         let oldDLC = try Data(contentsOf: ep1url)
         precondition(oldDLC == Data([9]))
+    }
+
+    static func checkHostSelection() throws {
+        let pool = HostPool(["fast", "slow"])
+        // Train both hosts equally: issue a burst before any completion, then report deterministic
+        // latency samples. A known slow host must not accumulate a second speculative request.
+        let samples = (0..<12).map { _ in pool.take() }
+        precondition(samples.filter { $0 == "slow" }.count >= 3)
+        precondition(samples.filter { $0 == "fast" }.count >= 3)
+        for host in samples { pool.done(host, bytes: 1_000_000, seconds: host == "fast" ? 2 : 12) }
+        let work = (0..<32).map { _ in pool.take() }
+        precondition(work.filter { $0 == "slow" }.count <= 1)
+        precondition(work.contains("slow"), "Keep a recovery probe")
+        for host in work { pool.release(host) }
+        let single = HostPool(["only"])
+        for _ in 0..<4 { precondition(single.take() == "only"); single.done("only", bytes: 1, seconds: 12) }
+        precondition(single.take() == "only" && single.take() == "only", "No alternative: use the lone server")
+        single.release("only"); single.release("only")
+        print("Host preference: at most one slow probe; lone host retained")
+    }
+
+    static func checkAdaptiveWindow() {
+        var tuner = AdaptiveDownloadWindow()
+        var n = 24
+        for _ in 0..<4 { n = tuner.observe(rate: 10_000_000, current: n, min: 8, max: 64) }
+        precondition(n == 28, "Probe by four requests after stable observations")
+        for _ in 0..<2 { n = tuner.observe(rate: 10_000_000, current: n, min: 8, max: 64) }
+        precondition(n == 24, "Flat throughput is not a benefit")
+        for _ in 0..<2 { n = tuner.observe(rate: 10_000_000, current: n, min: 8, max: 64) }
+        precondition(n == 24, "No immediate oscillation")
+        tuner.reset()
+        var bounded = 64
+        for _ in 0..<10 { bounded = tuner.observe(rate: 10_000_000, current: bounded, min: 8, max: 64); precondition((8...64).contains(bounded)) }
+    }
+
+    private static func fixturePlan(_ chunks: [Int], probe: OrderedFetchProbe) -> DLPlan {
+        DLPlan(files: [DLFile(path: "fixture", size: Int64(chunks.count),
+                             parts: chunks.map { DLPart(chunk: $0, offset: 0, length: 1) })],
+               chunkCount: (chunks.max() ?? 0) + 1, version: "ordered", versionName: "ordered") { try await probe.fetch($0) }
+    }
+
+    static func checkOrderedPrefetch(_ root: URL) async throws {
+        let probe = OrderedFetchProbe()
+        let sequence = [0, 1, 2, 2, 3, 4, 5]
+        let downloader = Downloader(plan: fixturePlan(sequence, probe: probe), dest: root)
+        downloader.parallel = 2
+        downloader.aheadLimit = 5
+        let running = Task { try await downloader.run(progress: { _ in }) }
+        defer { running.cancel() }
+        for _ in 0..<250 {
+            if await probe.started.count >= 4 { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let held = await probe.started
+        precondition(Set(held) == [0, 1, 2, 3] && held.count == 4, "Refill behind blocked head, respecting ahead budget and fetching shared chunk once")
+        let peak = await probe.peak
+        precondition(peak <= 2)
+        // Wait briefly while the gate remains closed: no requests beyond the byte window.
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let stillHeld = await probe.started
+        precondition(stillHeld == held)
+        await probe.releaseHead()
+        try await running.value
+        let output = try Data(contentsOf: root.appendingPathComponent("fixture"))
+        precondition(output == Data(sequence.map(UInt8.init)), "Writes remain byte-for-byte ordered")
+        let requests = await probe.started
+        precondition(requests.count == 6 && Set(requests).count == 6, "Shared chunks are not duplicated")
+        print("Ordered prefetch: 4 useful requests admitted behind a blocked head with 2 active slots")
+    }
+
+    static func checkRefillPause(_ root: URL) async throws {
+        let probe = OrderedFetchProbe(blocked: [0, 3])
+        let downloader = Downloader(plan: fixturePlan([0, 1, 2, 3, 4], probe: probe), dest: root)
+        downloader.parallel = 2; downloader.aheadLimit = 4
+        let running = Task { try await downloader.run(progress: { _ in }) }
+        defer { running.cancel() }
+        for _ in 0..<250 {
+            if await probe.started.contains(3) { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let started = await probe.started
+        precondition(started.contains(3))
+        running.cancel()
+        do { try await running.value; preconditionFailure("Expected cancellation") }
+        catch is CancellationError {}
+        let cancelled = await probe.cancelled
+        precondition(cancelled == [0, 3], "Pause cancels head and newly refilled request")
+        var plan = downloader.plan
+        plan.fetch = { Data([UInt8($0)]) }
+        try await Downloader(plan: plan, dest: root).run(progress: { _ in })
+        let output = try Data(contentsOf: root.appendingPathComponent("fixture"))
+        precondition(output == Data([0, 1, 2, 3, 4]))
     }
 
     static func checkPause(_ root: URL) async throws {
